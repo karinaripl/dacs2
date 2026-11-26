@@ -13,56 +13,43 @@ const PAGE_SIZE = 25
 
 export type Connection = { id: string; name: string; sourceId: string }
 export type RunStatus = { requestId: string; status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED'; processed: number; error: string | null }
-type RunEntry = RunStatus & { createdAt: string }
-type Page<T> = { items: T[]; nextOffset: number | null }
+export type RunEntry = RunStatus & { createdAt: string }
+export type Page<T> = { items: T[]; nextOffset: number | null }
 type Location = { bucket: string; key: string }
 type DocumentTemplate = { id: string; name: string; pathContains: string; nameContains: string; contentContains: string; retentionDays: number | null; retentionYears: number | null }
 type RelatedDocument = { path: string; kind: 'IDENTICAL_CONTENT' | 'SHARED_FRAGMENTS' | 'SHARED_IDENTIFIERS'; sharedFragments: number }
 type DocumentItem = { path: string; templates: { id: string; name: string; retainUntil: string | null; active: boolean }[]; needsScan: boolean; deleteBlocked: boolean; references: string[]; referencedBy: string[]; related: RelatedDocument[] }
 type DocumentPage = Page<DocumentItem> & { complete: boolean }
-type Assessment = {
-  path: string; u: number | null; b: number; s: number | null; status: string; usageReason: string;
-  signals: { rule: string; weight: number }[]; preferredPath: string | null; recommendation: string; responseState: string
-}
 type ArchiveEntry = { id: string; state: string; createdAt: string; details: { source: Location; destination: Location; sizeBytes: number } }
 type ArchivePreview = { source: Location; destination: Location; sizeBytes: number }
 
-const runLabels = { QUEUED: 'В очереди', RUNNING: 'Выполняется', COMPLETED: 'Завершён', FAILED: 'Ошибка' }
-const states: Record<string, string> = { KEEP: 'Сохранить', WARNING: 'Проверить', ARCHIVE_CONFIRMATION_REQUIRED: 'Предложено архивирование' }
-const reasons: Record<string, string> = {
-  RECENT_READ: 'Есть недавние обращения', AUDIT_COVERAGE_UNVERIFIED: 'Покрытие журнала не подтверждено',
-  NO_READS_OVER_UNUSED_WINDOW: 'Длительное отсутствие обращений', NO_READS_OVER_COOLING_WINDOW: 'Обращений давно не было',
-  NO_APPLICABLE_USAGE_RULE: 'Недостаточно данных для оценки использования',
-  NEWER_EXACT_DUPLICATE: 'Более свежий точный дубль', NAME_MARKER: 'Маркер в имени', FOLDER_MARKER: 'Маркер папки',
-  INACTIVE_OWNER: 'Неактивный владелец', OLD_MODIFICATION: 'Давнее изменение', SMALL_FILE: 'Малый размер',
-}
+export const runLabels = { QUEUED: 'В очереди', RUNNING: 'Выполняется', COMPLETED: 'Завершён', FAILED: 'Ошибка' }
 const archiveLabels: Record<string, string> = { ARCHIVED: 'В архиве', RESTORED: 'Восстановлены', PENDING: 'Ожидают завершения', DELETED: 'Удалены' }
 
-const url = (path: string, params: Record<string, string | number | null> = {}) => {
+export const url = (path: string, params: Record<string, string | number | null> = {}) => {
   const query = new URLSearchParams()
   for (const [key, value] of Object.entries(params)) if (value !== null) query.set(key, String(value))
   return query.size ? path + '?' + query : path
 }
 const implPath = (id: string) => '/api/impls/' + encodeURIComponent(id) + '/s3'
-const collected = (id: string) => '/api/collect/runs/' + encodeURIComponent(id)
-const date = (value: string) => new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value))
+export const collected = (id: string) => '/api/collect/runs/' + encodeURIComponent(id)
+export const date = (value: string) => new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value))
 const location = (value: Location) => 's3://' + value.bucket + '/' + value.key
 const size = (bytes: number | null) => bytes === null ? '—' : new Intl.NumberFormat('ru').format(bytes) + ' Б'
-const number = (value: number | null) => value === null ? '—' : new Intl.NumberFormat('ru', { maximumFractionDigits: 2 }).format(value)
 
-function useQuery<T>(path: string) {
+export function useQuery<T>(path: string, load: (path: string, init: RequestInit) => Promise<T> = requestJson<T>) {
   const [revision, setRevision] = useState(0)
   const refresh = useCallback(() => setRevision(value => value + 1), [])
   const [result, setResult] = useState<{ path: string; revision: number; data?: T; error?: unknown }>()
   useEffect(() => {
     if (!path) return
     const controller = new AbortController()
-    requestJson<T>(path, { signal: controller.signal }).then(
+    load(path, { signal: controller.signal }).then(
       data => { if (!controller.signal.aborted) setResult({ path, revision, data }) },
       error => { if (!controller.signal.aborted) setResult({ path, revision, error }) },
     )
     return () => controller.abort()
-  }, [path, revision])
+  }, [load, path, revision])
   const current = result?.path === path ? result : undefined
   return {
     data: current?.data, error: current?.revision === revision ? current.error : undefined,
@@ -71,7 +58,7 @@ function useQuery<T>(path: string) {
   }
 }
 
-function Status({ loading, error, empty, refresh }: {
+export function Status({ loading, error, empty, refresh }: {
   loading: boolean; error?: unknown; empty?: string; refresh?: () => void
 }) {
   if (error) return <div className="action-feedback error-feedback" role="alert">
@@ -88,7 +75,7 @@ function Heading({ title, tail }: { title: string; tail: string }) {
   return <div className="page-heading-row"><div><h1>{title} <span>{tail}</span></h1></div></div>
 }
 
-function Paging({ index, busy, hasNext, onBack, onNext }: {
+export function Paging({ index, busy, hasNext, onBack, onNext }: {
   index: number; busy: boolean; hasNext: boolean; onBack: () => void; onNext: () => void
 }) {
   if (!index && !hasNext) return null
@@ -108,8 +95,10 @@ export function ConnectionPicker({ items, value, onChange }: { items: Connection
   </label>
 }
 
-export function RunPicker({ implId, value, onChange, completedOnly = false, latestByDefault = false }: {
+export function RunPicker({ implId, value, onChange, completedOnly = false, latestByDefault = false,
+  selectedLabel, onRefresh, formatError }: {
   implId: string; value: string; onChange: (id: string) => void; completedOnly?: boolean; latestByDefault?: boolean
+  selectedLabel?: string; onRefresh?: () => void; formatError?: (error: unknown) => unknown
 }) {
   const [offset, setOffset] = useState(0)
   const history = useQuery<Page<RunEntry>>(implId ? url('/api/collect/' + encodeURIComponent(implId) + '/runs', { offset, limit: PAGE_SIZE }) : '')
@@ -118,19 +107,20 @@ export function RunPicker({ implId, value, onChange, completedOnly = false, late
     <label className="results-field">Сбор
       <select value={value} disabled={!implId} onChange={event => onChange(event.target.value)}>
         <option value="">{latestByDefault ? 'Последний завершённый сбор' : 'Выберите запуск'}</option>
-        {value && !entries.some(run => run.requestId === value) && <option value={value}>{value.slice(0, 8)}</option>}
+        {value && !entries.some(run => run.requestId === value) && <option value={value}>{selectedLabel ?? value.slice(0, 8)}</option>}
         {entries.map(run => <option key={run.requestId} value={run.requestId}>{date(run.createdAt)} · {runLabels[run.status]} · {run.processed} файлов</option>)}
       </select>
     </label>
-    <Status {...history} empty={implId && history.data && !entries.length ? 'На этой странице нет подходящих запусков.' : undefined} />
+    <Status {...history} error={formatError ? formatError(history.error) : history.error}
+      empty={implId && history.data && !entries.length ? 'На этой странице нет подходящих запусков.' : undefined} />
     <Paging index={offset / PAGE_SIZE} busy={history.loading} hasNext={history.data?.nextOffset != null}
       onBack={() => setOffset(offset - PAGE_SIZE)} onNext={() => setOffset(history.data?.nextOffset ?? offset)} />
-    {implId && <button type="button" className="text-action" onClick={history.refresh}><RefreshCw size={14} /> Обновить запуски</button>}
+    {implId && <button type="button" className="text-action" onClick={() => { history.refresh(); onRefresh?.() }}><RefreshCw size={14} /> Обновить запуски</button>}
   </div>
 }
 
-export function ResultsPage({ mode, items, implId, runId, onImpl, onRun, onGraph, onTemplates }: {
-  mode: 'pii' | 'recommendations'; items: Connection[]; implId: string; runId: string;
+export function ResultsPage({ items, implId, runId, onImpl, onRun, onGraph, onTemplates }: {
+  items: Connection[]; implId: string; runId: string;
   onImpl: (id: string) => void; onRun: (id: string) => void; onGraph: (path: string) => void; onTemplates: () => void
 }) {
   const run = useQuery<RunStatus>(runId ? collected(runId) : '')
@@ -142,8 +132,8 @@ export function ResultsPage({ mode, items, implId, runId, onImpl, onRun, onGraph
   }, [pending, run.refresh])
 
   return <>
-    {mode === 'pii' ? <Heading title="Персональные" tail="данные." /> : <Heading title="Оценка" tail="файлов." />}
-    {mode === 'pii' && <button className="button button-light" type="button" onClick={onTemplates}>Управлять шаблонами <ArrowRight size={14} /></button>}
+    <Heading title="Персональные" tail="данные." />
+    <button className="button button-light" type="button" onClick={onTemplates}>Управлять шаблонами <ArrowRight size={14} /></button>
     <section className="panel results-panel">
       <div className="results-toolbar">
         <ConnectionPicker items={items} value={implId} onChange={onImpl} />
@@ -153,9 +143,7 @@ export function ResultsPage({ mode, items, implId, runId, onImpl, onRun, onGraph
       {run.data && <p className="results-run-state" role="status">{runLabels[run.data.status]} · {run.data.processed} файлов{run.data.error ? ' · ' + run.data.error : ''}</p>}
       {!runId && <p className="empty-note">Выберите подключение и запуск, чтобы открыть отчёт.</p>}
     </section>
-    {run.data?.status === 'COMPLETED' && (mode === 'pii'
-      ? <DocumentBrowser key={runId} implId={implId} runId={runId} onGraph={onGraph} />
-      : <Assessments key={runId} runId={runId} implId={implId} />)}
+    {run.data?.status === 'COMPLETED' && <DocumentBrowser key={runId} implId={implId} runId={runId} onGraph={onGraph} />}
   </>
 }
 
@@ -339,39 +327,11 @@ function parseLocation(path: string): Location | null {
   return match ? { bucket: match[1], key: match[2] } : null
 }
 
-function Assessments({ implId, runId }: { implId: string; runId: string }) {
-  const [offset, setOffset] = useState(0)
-  const scores = useQuery<Assessment[]>(url(collected(runId) + '/aging', { offset, limit: PAGE_SIZE + 1 }))
-  const rows = scores.data?.slice(0, PAGE_SIZE) ?? []
-  return <section className="panel results-panel">
-    <h2>Рекомендации по файлам</h2>
-    <Status {...scores} empty={scores.data?.length === 0 ? 'В этом сборе нет файлов с достаточными данными для рекомендаций.' : undefined} />
-    <div className="result-list">{rows.map(score => {
-      const source = parseLocation(score.path)
-      const label = states[score.responseState] ?? score.responseState
-      return <details className="result-row" key={score.path}>
-        <summary><span><strong>{source?.key.slice(source.key.lastIndexOf('/') + 1) ?? score.path}</strong><small>{score.path}</small></span>
-          <span className={'result-badge ' + (score.responseState === 'KEEP' ? '' : 'attention')}>{label}</span>
-          <span className="score-value">{number(score.s)}</span>
-        </summary>
-        <dl className="result-details">
-          <div><dt>Использование U</dt><dd>{number(score.u)}</dd></div><div><dt>ROT B</dt><dd>{number(score.b)}</dd></div>
-          <div><dt>Состояние</dt><dd>{({ ACTIVE: 'Активен', COOLING: 'Остывает', OBSOLETE: 'Устарел', INSUFFICIENT_DATA: 'Недостаточно данных' } as Record<string, string>)[score.status] ?? score.status}</dd></div>
-          <div><dt>История использования</dt><dd>{reasons[score.usageReason] ?? score.usageReason}</dd></div>
-          {score.preferredPath && <div><dt>Предпочтительный экземпляр</dt><dd>{score.preferredPath}</dd></div>}
-        </dl>
-        {!!score.signals.length && <ul className="result-signals">{score.signals.map(signal => <li key={signal.rule}>{reasons[signal.rule] ?? signal.rule}: +{number(signal.weight)}</li>)}</ul>}
-        {implId && score.responseState === 'ARCHIVE_CONFIRMATION_REQUIRED' && <ArchiveButton implId={implId} path={score.path} />}
-      </details>
-    })}</div>
-    <Paging index={offset / PAGE_SIZE} busy={scores.loading} hasNext={(scores.data?.length ?? 0) > PAGE_SIZE}
-      onBack={() => setOffset(offset - PAGE_SIZE)} onNext={() => setOffset(offset + PAGE_SIZE)} />
-  </section>
-}
-
 const filesystemArchivePath = (implId: string) => '/api/documents/' + encodeURIComponent(implId) + '/archive'
 
-function ArchiveButton({ implId, path }: { implId: string; path: string }) {
+export function ArchiveButton({ implId, path, label = 'Архивировать', onArchived, formatError }: {
+  implId: string; path: string; label?: string; onArchived?: () => void; formatError?: (error: unknown) => unknown
+}) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   const [done, setDone] = useState(false)
@@ -383,6 +343,7 @@ function ArchiveButton({ implId, path }: { implId: string; path: string }) {
         if (window.confirm('Создать архивную копию?\\n' + path)) {
           await requestJson(filesystemArchivePath(implId), { method: 'POST', body: JSON.stringify({ path }) })
           setDone(true)
+          onArchived?.()
         }
         return
       }
@@ -393,13 +354,14 @@ function ArchiveButton({ implId, path }: { implId: string; path: string }) {
       if (window.confirm('Создать архивную копию?\n' + location(preview.source) + '\n→ ' + location(preview.destination))) {
         await requestJson(base + '/confirm', { method: 'POST', body: JSON.stringify({ confirmed: true, preview }) })
         setDone(true)
+        onArchived?.()
       }
     } catch (failure) { setError(failure) }
     finally { setBusy(false) }
   }
   return <div><button type="button" className="button button-light" disabled={busy || done} onClick={() => void archiveFile()}>
-    <Archive size={14} /> {done ? 'Копия в архиве' : busy ? 'Обработка…' : 'Архивировать'}
-  </button><Status loading={false} error={error} /></div>
+    <Archive size={14} /> {done ? 'Копия в архиве' : busy ? 'Обработка…' : label}
+  </button><Status loading={false} error={formatError ? formatError(error) : error} /></div>
 }
 
 export function ArchivePage({ items, implId, onImpl, onGraph }: { items: Connection[]; implId: string; onImpl: (id: string) => void; onGraph: () => void }) {

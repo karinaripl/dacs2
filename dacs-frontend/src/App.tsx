@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from 'react'
 import { Link, Route, Routes } from 'react-router-dom'
 import { ApiError, KEYCLOAK_LOGIN_URL, requestJson, requestVoid, streamChat } from './api'
 import { ArchivePage, ConnectionPicker, GraphPage, ResultsPage, RunPicker, TemplatesPage, FILE_STORAGE_SOURCE, S3_SOURCE, supportsCollection } from './ResultsPages'
+import { RecommendationsPage } from './RecommendationsPage'
 import type { Connection, RunStatus } from './ResultsPages'
 import {
   AlertCircle,
@@ -764,8 +765,13 @@ function HomePage() {
         {active === 'sources' && <SourcesPage data={data} onStarted={openRun} />}
         {active === 'chats' && <ChatsPage items={data.implementations} />}
         {active === 'templates' && <TemplatesPage />}
-        {(active === 'pii' || active === 'recommendations') && <ResultsPage mode={active} items={data.implementations}
+        {active === 'pii' && <ResultsPage items={data.implementations}
           implId={implId} runId={runId} onImpl={selectImpl} onRun={setRunId} onGraph={openGraph} onTemplates={() => setActive('templates')} />}
+        {active === 'recommendations' && <RecommendationsPage items={data.implementations}
+          implId={implId} runId={runId} onImpl={selectImpl} onRun={setRunId} onGraph={(path, selectedRun) => {
+            setRunId(selectedRun)
+            openGraph(path)
+          }} />}
         {active === 'dependencies' && <GraphPage items={data.implementations} implId={implId} runId={runId} target={graphTarget} onImpl={selectImpl} onRun={id => { setRunId(id); setGraphTarget('') }} />}
         {active === 'archive' && <ArchivePage items={data.implementations} implId={implId} onImpl={selectImpl} onGraph={() => { setGraphTarget(''); setActive('dependencies') }} />}
         <footer className="workspace-footer"><span>© DACS</span></footer>

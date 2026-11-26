@@ -1,0 +1,29 @@
+databaseChangeLog:
+  - changeSet:
+      id: 012-recommendation-decisions
+      author: dacs
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE recommendation_decisions (
+                  id uuid PRIMARY KEY,
+                  recommendation_id uuid NOT NULL,
+                  implementation_id uuid NOT NULL REFERENCES impl(id) ON DELETE CASCADE,
+                  owner_id uuid NOT NULL,
+                  recommendation_type text NOT NULL,
+                  status text NOT NULL CHECK (status IN ('APPROVED', 'REJECTED', 'POSTPONED')),
+                  request_id uuid NOT NULL REFERENCES collection_runs(id) ON DELETE CASCADE,
+                  basis_fingerprint varchar(64) NOT NULL,
+                  comment varchar(1000),
+                  decided_at timestamptz NOT NULL,
+                  updated_at timestamptz NOT NULL,
+                  postponed_until timestamptz,
+                  UNIQUE (owner_id, implementation_id, recommendation_id),
+                  CHECK (
+                      (status = 'POSTPONED' AND postponed_until IS NOT NULL AND postponed_until > decided_at)
+                      OR (status <> 'POSTPONED' AND postponed_until IS NULL)
+                  )
+              );
+      rollback:
+        - sql:
+            sql: DROP TABLE recommendation_decisions;
