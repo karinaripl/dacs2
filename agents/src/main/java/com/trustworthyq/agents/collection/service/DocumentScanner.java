@@ -60,7 +60,9 @@ public final class DocumentScanner {
     }
 
     public DocumentEvidence finish(String eTag) {
-        if (format == Format.UNSUPPORTED) return new DocumentEvidence(Set.of(), terms.keySet(), Set.of(), true, false, eTag, Set.of());
+        if (format == Format.UNSUPPORTED) {
+            return new DocumentEvidence(Set.of(), terms.keySet(), Set.of(), false, false, eTag, Set.of(), Set.of());
+        }
         var document = switch (format) {
             case PDF -> truncated ? new DocumentText("", Set.of(), false) : DocumentText.pdf(bytes.toByteArray());
             case OFFICE -> truncated ? new DocumentText("", Set.of(), false) : DocumentText.office(bytes.toByteArray());
@@ -74,19 +76,20 @@ public final class DocumentScanner {
             if (!term.isBlank() && folded.contains(term.toLowerCase(Locale.ROOT))) matches.add(id);
         });
         Set<String> references = new LinkedHashSet<>();
-        document.links().forEach(value -> addReference(references, value));
+        Set<String> explicitLinks = new LinkedHashSet<>();
+        document.links().forEach(value -> addReference(references, explicitLinks, value, true));
         var matcher = REFERENCES.matcher(content);
         while (matcher.find()) {
             String value = matcher.group(1) != null ? matcher.group(1)
                     : matcher.group(2) != null ? matcher.group(2) : matcher.group(3);
-            addReference(references, value);
+            addReference(references, explicitLinks, value, matcher.group(1) != null || matcher.group(2) != null);
             if (references.size() >= MAX_REFERENCES) {
                 truncated = true;
                 break;
             }
         }
         return new DocumentEvidence(references, terms.keySet(), matches, !truncated && document.complete(), true, eTag,
-                fingerprints(folded));
+                fingerprints(folded), explicitLinks);
     }
 
     private static Set<String> fingerprints(String folded) {
@@ -144,10 +147,18 @@ public final class DocumentScanner {
         }
     }
 
-    private static void addReference(Set<String> references, String value) {
+    private static void addReference(Set<String> references, Set<String> explicitLinks, String value, boolean explicitLink) {
+        String path = normalizeReference(value);
+        if (path == null) return;
+        references.add(path);
+        if (explicitLink) explicitLinks.add(path);
+    }
+
+    private static String normalizeReference(String value) {
+        if (value == null) return null;
         String path = value.split("[?#]", 2)[0].strip();
         if (path.isEmpty() || path.length() > 2048 || path.startsWith("//")
-                || path.indexOf(':') >= 0 && !path.startsWith("s3://") && !path.startsWith("file:///")) return;
-        references.add(path);
+                || path.indexOf(':') >= 0 && !path.startsWith("s3://") && !path.startsWith("file:///")) return null;
+        return path;
     }
 }

@@ -7,77 +7,118 @@ import java.util.*;
 
 final class RelatedDocuments {
     private static final int MAX_POSTINGS = 32;
-    private static final int MAX_RELATED = 12;
+    static final int MAX_GRAPH_POSTINGS = 256;
+    private static final int DEFAULT_PAGE_SIZE = 12;
     private static final String EMPTY_FILE_HASH = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     private final Map<String, List<Node>> copies = new HashMap<>();
-    private final Map<String, List<Node>> phrases = new HashMap<>();
+    private final Map<String, List<Node>> fingerprints = new HashMap<>();
+    private final Set<String> truncatedFingerprints = new HashSet<>();
+    private final int maxPostings;
 
     RelatedDocuments(Collection<Node> nodes, Collection<Node> selected) {
+        this(nodes, selected, MAX_POSTINGS);
+    }
+
+    RelatedDocuments(Collection<Node> nodes, Collection<Node> selected, int maxPostings) {
+        this.maxPostings = Math.max(1, maxPostings);
         for (Node node : selected) {
             if (node.hash() != null && !node.hash().equals(EMPTY_FILE_HASH)) {
                 copies.putIfAbsent(node.hash(), new ArrayList<>());
             }
-            node.fingerprints().forEach(hash -> phrases.putIfAbsent(hash, new ArrayList<>()));
+            node.fingerprints().forEach(hash -> fingerprints.putIfAbsent(hash, new ArrayList<>()));
         }
         for (Node node : nodes) {
-            index(copies, node.hash(), node);
-            node.fingerprints().forEach(hash -> index(phrases, hash, node));
+            indexCopy(node);
+            node.fingerprints().forEach(hash -> indexFingerprint(hash, node));
         }
     }
 
-    private static void index(Map<String, List<Node>> index, String key, Node node) {
-        var postings = index.get(key);
-        if (postings != null && postings.size() <= MAX_POSTINGS) postings.add(node);
+    private void indexCopy(Node node) {
+        var postings = copies.get(node.hash());
+        if (postings != null) postings.add(node);
     }
 
-    List<Related> find(Node source, Set<String> direct) {
-        return find(source, direct, false);
+    private void indexFingerprint(String hash, Node node) {
+        var postings = fingerprints.get(hash);
+        if (postings == null) return;
+        if (postings.size() < maxPostings) postings.add(node);
+        else truncatedFingerprints.add(hash);
     }
 
-    List<Related> textMatches(Node source) {
-        return find(source, Set.of(), true);
-    }
-
-    private List<Related> find(Node source, Set<String> direct, boolean textOnly) {
+    Result find(Node source, String relationType, long requestedOffset, int requestedLimit) {
+        long offset = Math.max(0, requestedOffset);
+        int limit = Math.clamp(requestedLimit, 1, 100);
+        boolean textRelationshipsRequested = relationType == null || relationType.isBlank() || "ALL".equals(relationType)
+                || "SHARED_IDENTIFIERS".equals(relationType) || "SHARED_FRAGMENTS".equals(relationType);
+        boolean complete = !textRelationshipsRequested
+                || source.fingerprints().stream().noneMatch(truncatedFingerprints::contains);
         Map<String, Related> results = new LinkedHashMap<>();
-        for (Node copy : copies.getOrDefault(source.hash(), List.of())) {
-            if (!copy.path().equals(source.path()) && !direct.contains(copy.path())) {
-                results.put(copy.path(), new Related(copy.path(), "IDENTICAL_CONTENT", 0));
-            }
-        }
-        Map<Node, Integer> shared = new IdentityHashMap<>();
-        Map<Node, Integer> identifiers = new IdentityHashMap<>();
-        for (String hash : source.fingerprints()) {
-            List<Node> postings = phrases.get(hash);
-            if (postings.size() > MAX_POSTINGS) continue;
-            for (Node target : postings) {
-                if (!target.path().equals(source.path()) && !direct.contains(target.path())
-                        && !results.containsKey(target.path())
-                        && (!textOnly || source.hash() == null || !source.hash().equals(target.hash()))) {
-                    var matches = hash.startsWith("id:") ? identifiers : shared;
-                    matches.merge(target, 1, Integer::sum);
+
+        List<Node> duplicateGroup = copies.getOrDefault(source.hash(), List.of());
+        if (!EMPTY_FILE_HASH.equals(source.hash()) && source.hash() != null && duplicateGroup.size() > 1) {
+            String preferred = duplicateGroup.stream().map(Node::preferredPath).filter(Objects::nonNull).findFirst().orElse(null);
+            for (Node copy : duplicateGroup) {
+                if (!copy.path().equals(source.path())) {
+                    results.put(copy.path(), new Related(copy.path(), "IDENTICAL_CONTENT", 0,
+                            "Совпадает SHA-256", "SHA-256", null, preferred,
+                            "Более поздняя дата изменения; при равенстве — путь", duplicateGroup.size()));
                 }
             }
         }
-        if (!textOnly) identifiers.forEach((target, count) ->
-                results.put(target.path(), new Related(target.path(), "SHARED_IDENTIFIERS", count)));
-        shared.forEach((target, count) -> {
+
+        Map<Node, Integer> sharedFragments = new IdentityHashMap<>();
+        Map<Node, Integer> sharedIdentifiers = new IdentityHashMap<>();
+        for (String hash : source.fingerprints()) {
+            List<Node> postings = fingerprints.get(hash);
+            if (postings == null) continue;
+            if (truncatedFingerprints.contains(hash)) complete = false;
+            for (Node target : postings) {
+                if (target.path().equals(source.path()) || results.containsKey(target.path())
+                        || source.hash() != null && source.hash().equals(target.hash())) continue;
+                var matches = hash.startsWith("id:") ? sharedIdentifiers : sharedFragments;
+                matches.merge(target, 1, Integer::sum);
+            }
+        }
+        sharedIdentifiers.forEach((target, count) -> results.putIfAbsent(target.path(), new Related(target.path(),
+                "SHARED_IDENTIFIERS", count, "Совпали отпечатки извлечённых идентификаторов",
+                "DOCUMENT_IDENTIFIER_FINGERPRINT_V1", null, null, null, 0)));
+        sharedFragments.forEach((target, count) -> {
             long smaller = Math.min(phraseCount(source), phraseCount(target));
-            if (count >= 4 && count * 100 >= smaller * 20) {
-                results.putIfAbsent(target.path(), new Related(target.path(), "SHARED_FRAGMENTS", count));
+            if (count >= 4 && count * 100L >= smaller * 20L) {
+                results.putIfAbsent(target.path(), new Related(target.path(), "SHARED_FRAGMENTS", count,
+                        "Совпали отпечатки четырёхсловных фрагментов; процент сходства не рассчитывается",
+                        "FOUR_WORD_FINGERPRINT_V1", null, null, null, 0));
             }
         });
-        return results.values().stream().filter(link -> !textOnly || "SHARED_FRAGMENTS".equals(link.kind())).sorted(Comparator
-                .comparingInt((Related link) -> switch (link.kind()) {
-                    case "IDENTICAL_CONTENT" -> 0;
-                    case "SHARED_IDENTIFIERS" -> 1;
-                    default -> 2;
-                })
-                .thenComparing(Comparator.comparingInt(Related::sharedFragments).reversed())
-                .thenComparing(Related::path)).limit(MAX_RELATED).toList();
+
+        var ordered = results.values().stream()
+                .filter(link -> matchesFilter(link.kind(), relationType))
+                .sorted(Comparator.comparingInt((Related link) -> switch (link.kind()) {
+                            case "IDENTICAL_CONTENT" -> 0;
+                            case "SHARED_IDENTIFIERS" -> 1;
+                            default -> 2;
+                        })
+                        .thenComparing(Comparator.comparingInt(Related::sharedFragments).reversed())
+                        .thenComparing(Related::path))
+                .toList();
+        int start = (int) Math.min(offset, ordered.size());
+        int end = Math.min(ordered.size(), start + limit);
+        Long next = end < ordered.size() ? (long) end : null;
+        return new Result(ordered.subList(start, end), ordered.size(), next, complete);
+    }
+
+    List<Related> textMatches(Node source) {
+        return find(source, "SHARED_FRAGMENTS", 0, DEFAULT_PAGE_SIZE).items();
+    }
+
+    private static boolean matchesFilter(String kind, String filter) {
+        return filter == null || filter.isBlank() || "ALL".equals(filter) || kind.equals(filter);
     }
 
     private static long phraseCount(Node node) {
         return node.fingerprints().stream().filter(hash -> !hash.startsWith("id:")).count();
+    }
+
+    record Result(List<Related> items, int total, Long nextOffset, boolean complete) {
     }
 }

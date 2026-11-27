@@ -110,6 +110,17 @@ services:
     networks:
       - keycloak-net
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - keycloak-net
+
   core:
     build:
       context: ../core
@@ -122,6 +133,7 @@ services:
       OLLAMA_MODEL: ${OLLAMA_MODEL:-dacs-qwen3}
       OLLAMA_CONTEXT_TOKENS: ${OLLAMA_CONTEXT_TOKENS:-8192}
       OLLAMA_MAX_OUTPUT_TOKENS: ${OLLAMA_MAX_OUTPUT_TOKENS:-1024}
+      SPRING_DATA_REDIS_HOST: redis
       SPRING_DATASOURCE_URL: jdbc:postgresql://core-db:5432/core
       SPRING_DATASOURCE_USERNAME: core
       SPRING_DATASOURCE_PASSWORD: core_pass
@@ -144,6 +156,8 @@ services:
       keycloak:
         condition: service_healthy
       kafka:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     networks:
       - keycloak-net
@@ -221,7 +235,7 @@ services:
       OLLAMA_KV_CACHE_TYPE: q8_0
       OLLAMA_NUM_PARALLEL: "1"
     ports:
-      - "127.0.0.1:11434:11434"
+      - "127.0.0.1:${OLLAMA_HOST_PORT:-11434}:11434"
     volumes:
       - ollama_data:/root/.ollama
     healthcheck:

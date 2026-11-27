@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useId, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
-import { Archive, ArrowLeft, ArrowRight, File, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import type { FormEvent, PointerEvent as ReactPointerEvent, ReactNode, WheelEvent as ReactWheelEvent } from 'react'
+import { Archive, ArrowLeft, ArrowRight, File, Info, Maximize2, RefreshCw, ZoomIn, ZoomOut } from 'lucide-react'
 import { ApiError, KEYCLOAK_LOGIN_URL, requestJson, requestVoid } from './api'
+import { signalLabels, usageLabels } from './recommendations'
+import { centerGraphPoint, graphCoverageMessage, graphEdgesForFilter, layoutGraph, noGraphResultMessage,
+  referenceProofLabel, relationLabel, runUnavailableMessage, selectGraphPath, targetMissing, uniqueGraphEdges,
+  zoomGraphView } from './dependencyGraph'
+import type { GraphEdge, RelationFilter, RelationKind } from './dependencyGraph'
 
 export const S3_SOURCE = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a14'
 export const FILE_STORAGE_SOURCE = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a15'
@@ -17,9 +22,31 @@ export type RunEntry = RunStatus & { createdAt: string }
 export type Page<T> = { items: T[]; nextOffset: number | null }
 type Location = { bucket: string; key: string }
 type DocumentTemplate = { id: string; name: string; pathContains: string; nameContains: string; contentContains: string; retentionDays: number | null; retentionYears: number | null }
-type RelatedDocument = { path: string; kind: 'IDENTICAL_CONTENT' | 'SHARED_FRAGMENTS' | 'SHARED_IDENTIFIERS'; sharedFragments: number }
-type DocumentItem = { path: string; templates: { id: string; name: string; retainUntil: string | null; active: boolean }[]; needsScan: boolean; deleteBlocked: boolean; references: string[]; referencedBy: string[]; related: RelatedDocument[] }
-type DocumentPage = Page<DocumentItem> & { complete: boolean }
+type RelatedDocument = {
+  path: string; kind: RelationKind; sharedFragments: number; basis: string; algorithm: string
+  similarityPercent: number | null; preferredPath: string | null; preferredReason: string | null; groupSize: number
+}
+type ReferenceProof = { value: string; kind: 'DOCUMENT_LINK' | 'FILE_MENTION' | 'REFERENCE_SOURCE_UNKNOWN' }
+type ReferenceEdge = { fromPath: string; toPath: string; direction: 'INCOMING' | 'OUTGOING'; algorithm: string; evidence: ReferenceProof[] }
+type FileFacts = {
+  extension: string | null; sizeBytes: number | null; creationTime: string | null; modificationTime: string | null; lastAccessTime: string | null
+  owner: { id: string | null; displayName: string | null } | null
+  accessRights: { type: string | null; principal: string | null; permission: string | null }[] | null
+  accessStatistics: { successfulReads: number | null; lastReadTime: string | null; coverageStart: string | null; coverageEnd: string | null } | null
+  sha256: string | null; simhash: string | null
+}
+type AgingAssessment = {
+  path: string; u: number | null; b: number; s: number | null; status: string; usageReason: string
+  signals: { rule: string; weight: number }[]; preferredPath: string | null; recommendation: string
+  responseState: string; piiStatus: string | null
+}
+type DocumentItem = {
+  path: string; templates: { id: string; name: string; retainUntil: string | null; active: boolean }[]
+  needsScan: boolean; deleteBlocked: boolean; references: string[]; referencedBy: string[]; related: RelatedDocument[]
+  facts: FileFacts | null; aging: AgingAssessment | null; preferredPath: string | null; referenceEdges: ReferenceEdge[]
+  relatedTotal: number; relatedNextOffset: number | null; relatedComplete: boolean
+}
+type DocumentPage = Page<DocumentItem> & { runId: string; complete: boolean }
 type ArchiveEntry = { id: string; state: string; createdAt: string; details: { source: Location; destination: Location; sizeBytes: number } }
 type ArchivePreview = { source: Location; destination: Location; sizeBytes: number }
 
@@ -103,6 +130,15 @@ export function RunPicker({ implId, value, onChange, completedOnly = false, late
   const [offset, setOffset] = useState(0)
   const history = useQuery<Page<RunEntry>>(implId ? url('/api/collect/' + encodeURIComponent(implId) + '/runs', { offset, limit: PAGE_SIZE }) : '')
   const entries = (history.data?.items ?? []).filter(run => !completedOnly || run.status === 'COMPLETED')
+  const latestRun = history.data?.items[0]
+  const runNotice = completedOnly && latestRun?.status === 'RUNNING'
+    ? 'Сбор выполняется. Здесь показан последний завершённый результат; обновите список после завершения.'
+    : completedOnly && latestRun?.status === 'QUEUED'
+      ? 'Новый сбор ожидает запуска. Здесь показан последний завершённый результат.'
+    : completedOnly && latestRun?.status === 'FAILED'
+        ? `Последний сбор завершился ошибкой${latestRun.error ? ': ' + latestRun.error : ''}.${entries.length ? ' Показан последний завершённый сбор.' : ' Запустите сбор повторно.'}`
+        : completedOnly && history.data && !entries.length
+          ? 'Нет завершённых сборов. Сначала запустите сбор для этого подключения.' : undefined
   return <div className="results-run-picker">
     <label className="results-field">Сбор
       <select value={value} disabled={!implId} onChange={event => onChange(event.target.value)}>
@@ -113,6 +149,7 @@ export function RunPicker({ implId, value, onChange, completedOnly = false, late
     </label>
     <Status {...history} error={formatError ? formatError(history.error) : history.error}
       empty={implId && history.data && !entries.length ? 'На этой странице нет подходящих запусков.' : undefined} />
+    {runNotice && <p className="empty-note" role="status">{runNotice}</p>}
     <Paging index={offset / PAGE_SIZE} busy={history.loading} hasNext={history.data?.nextOffset != null}
       onBack={() => setOffset(offset - PAGE_SIZE)} onNext={() => setOffset(history.data?.nextOffset ?? offset)} />
     {implId && <button type="button" className="text-action" onClick={() => { history.refresh(); onRefresh?.() }}><RefreshCw size={14} /> Обновить запуски</button>}
@@ -219,93 +256,330 @@ function TemplateEditor() {
   </section>
 }
 
-function DocumentBrowser({ implId, runId, graph = false, target, onGraph }: {
-  implId: string; runId: string; graph?: boolean; target?: string; onGraph?: (path: string) => void
+function DocumentBrowser({ implId, runId, onGraph }: {
+  implId: string; runId: string; onGraph?: (path: string) => void
 }) {
-  const [search, setSearch] = useState(target ?? '')
-  const [mode, setMode] = useState(graph ? 'graph' : 'matched')
+  const [search, setSearch] = useState('')
+  const [mode, setMode] = useState('matched')
   const [offset, setOffset] = useState(0)
-  const [selected, setSelected] = useState(target ?? '')
-  const data = useQuery<DocumentPage>(url('/api/documents/' + encodeURIComponent(implId), { run: runId || null, search, mode, offset, limit: PAGE_SIZE }))
-  const focus = data.data?.items.find(item => item.path === selected) ?? data.data?.items[0]
-  function open(path: string) { setMode('graph'); setSearch(path); setSelected(path); setOffset(0) }
+  const data = useQuery<DocumentPage>(url('/api/documents/' + encodeURIComponent(implId), {
+    run: runId || null, search, mode, offset, limit: PAGE_SIZE,
+  }))
   return <section className="panel results-panel">
-    <h2>{graph ? 'Связи документов' : 'Сопоставление с шаблонами'}</h2>
+    <h2>Сопоставление с шаблонами</h2>
     <div className="results-toolbar">
       <label className="results-field">Поиск по пути<input type="search" value={search} onChange={event => { setSearch(event.target.value); setOffset(0) }} /></label>
       <label className="results-field">Показать<select value={mode} onChange={event => { setMode(event.target.value); setOffset(0) }}>
-        <option value={graph ? 'linked' : 'matched'}>{graph ? 'Документы с прямыми ссылками' : 'Совпадения и ожидающие сбора'}</option>
-        <option value={graph ? 'graph' : 'all'}>Все документы</option>
+        <option value="matched">Совпадения и ожидающие сбора</option>
+        <option value="all">Все документы</option>
       </select></label>
     </div>
-    <Status {...data} empty={data.data?.items.length === 0 ? 'Документы по выбранным условиям не найдены.' : undefined} />
-    {graph && data.data && !data.data.complete && <p className="empty-note">Сведения о ссылках неполные. Удаление по этому сбору недоступно.</p>}
-    {graph && focus && <>
-      <label className="results-field">Документ<select value={focus.path} onChange={event => setSelected(event.target.value)}>
-        {data.data?.items.map(item => <option key={item.path}>{item.path}</option>)}
-      </select></label>
-      <ReferenceGraph key={focus.path} focus={focus} onOpen={open} />
-      {!focus.needsScan && !focus.templates.some(template => template.active) &&
-        <ArchiveButton key={focus.path} implId={implId} path={focus.path} />}
-    </>}
-    {!graph && <div className="result-list">{data.data?.items.map(item => <details className="result-row" key={item.path}>
+    <Status {...data} error={data.error} empty={data.data?.items.length === 0 ? noGraphResultMessage(mode) : undefined} />
+    <div className="result-list">{data.data?.items.map(item => <details className="result-row" key={item.path}>
       <summary><span><strong>{item.path.slice(item.path.lastIndexOf('/') + 1)}</strong><small>{item.path}</small></span>
         <span className={'result-badge' + (item.deleteBlocked ? ' attention' : '')}>{item.needsScan ? 'Требуется новый сбор' : item.deleteBlocked ? 'Удаление заблокировано' : item.templates.length ? 'Срок хранения истёк' : 'Без шаблона'}</span>
       </summary>
       {item.templates.map(template => <p key={template.id}>{template.name} · {template.retainUntil ? `хранить до ${date(template.retainUntil)}` : 'дата изменения неизвестна'}</p>)}
       {onGraph && <button className="button button-light" type="button" onClick={() => onGraph(item.path)}>Открыть связи <ArrowRight size={14} /></button>}
-    </details>)}</div>}
+    </details>)}</div>
     <Paging index={offset / PAGE_SIZE} busy={data.loading} hasNext={data.data?.nextOffset != null}
       onBack={() => setOffset(offset - PAGE_SIZE)} onNext={() => setOffset(data.data?.nextOffset ?? offset)} />
   </section>
 }
 
-function ReferenceGraph({ focus, onOpen }: { focus: DocumentItem; onOpen: (path: string) => void }) {
-  const marker = useId()
-  const [offset, setOffset] = useState(0)
-  const limit = 8
-  const incoming = focus.referencedBy.slice(offset, offset + limit)
-  const outgoing = focus.references.slice(offset, offset + limit)
-  const count = Math.max(focus.referencedBy.length, focus.references.length)
-  const related = focus.related ?? []
-  const y = (index: number, total: number) => 100 * (index + .5) / total
-  const filename = (path: string) => path.slice(path.lastIndexOf('/') + 1)
-  const neighbors = (paths: string[], side: 'incoming' | 'outgoing') => paths.map((path, index) =>
-    <button key={path} type="button" title={path} style={{ top: y(index, paths.length) + '%' }}
-      className={'document-node document-node-' + side} onClick={() => onOpen(path)}>
-      <File size={15} /><span>{filename(path)}</span>
-    </button>)
-  return <figure className="reference-graph">
-    <figcaption><span>Входящие ссылки · {focus.referencedBy.length}</span><span>Выбранный документ</span><span>Исходящие ссылки · {focus.references.length}</span></figcaption>
-    <div className="reference-graph-canvas" style={{ height: Math.max(190, 60 * Math.max(incoming.length, outgoing.length)) }}>
-      <svg className="reference-graph-edges" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-        <defs><marker id={marker} markerWidth="3" markerHeight="3" refX="2" refY="1.5" orient="auto">
-          <path d="M 0 0 L 2 1.5 L 0 3" fill="none" stroke="currentColor" />
-        </marker></defs>
-        {incoming.map((path, index) => <path key={path}
-          d={`M 28 ${y(index, incoming.length)} C 33 ${y(index, incoming.length)}, 33 50, 37 50`} markerEnd={`url(#${marker})`} />)}
-        {outgoing.map((path, index) => <path key={path}
-          d={`M 63 50 C 67 50, 67 ${y(index, outgoing.length)}, 72 ${y(index, outgoing.length)}`} markerEnd={`url(#${marker})`} />)}
-      </svg>
-      {neighbors(incoming, 'incoming')}
-      <div className="document-node document-node-focus" title={focus.path}>
-        <File size={18} /><strong>{filename(focus.path)}</strong>
-        {focus.deleteBlocked && <span className="result-badge attention">Защищён</span>}
-      </div>
-      {neighbors(outgoing, 'outgoing')}
+function FileDetails({ focus }: { focus: DocumentItem }) {
+  const facts = focus.facts
+  const aging = focus.aging
+  const fileName = focus.path.slice(focus.path.lastIndexOf('/') + 1)
+  const extension = facts?.extension ? facts.extension.toUpperCase() : null
+  const bytes = facts?.sizeBytes
+  const sizeLabel = bytes == null ? 'Нет данных от источника' : new Intl.NumberFormat('ru').format(bytes) + ' Б'
+  const ageLabels: Record<string, string> = {
+    ACTIVE: 'Активен', COOLING: 'Остывает', OBSOLETE: 'Устарел', INSUFFICIENT_DATA: 'Недостаточно данных',
+  }
+  const usageLabel = aging ? usageLabels[aging.usageReason] ?? 'Основание оценки не определено' : 'Оценка недоступна'
+  const preferred = focus.preferredPath ?? aging?.preferredPath ?? null
+  return <section className="graph-file-details" aria-label="Подробности выбранного файла">
+    <div className="graph-detail-section">
+      <h3>Основная информация</h3>
+      <dl className="result-details">
+        <div><dt>Файл</dt><dd>{fileName}</dd></div>
+        <div><dt>Расположение</dt><dd>{focus.path}</dd></div>
+        <div><dt>Формат</dt><dd>{extension ?? 'Нет данных от источника'}</dd></div>
+        <div><dt>Размер</dt><dd>{sizeLabel}</dd></div>
+        <div><dt>Создан</dt><dd>{facts?.creationTime ? date(facts.creationTime) : 'Нет данных от источника'}</dd></div>
+        <div><dt>Изменён</dt><dd>{facts?.modificationTime ? date(facts.modificationTime) : 'Нет данных от источника'}</dd></div>
+        <div><dt>Владелец</dt><dd>{facts?.owner?.displayName || facts?.owner?.id || 'Нет данных от источника'}</dd></div>
+        <div><dt>Последний доступ</dt><dd>{facts?.lastAccessTime
+          ? `${date(facts.lastAccessTime)} · метаданные источника, не журнал обращений`
+          : 'Нет данных от источника'}</dd></div>
+      </dl>
+      <details className="graph-technical-details"><summary>Права доступа и технические данные</summary>
+        {facts?.sha256 && <p>SHA‑256: <code>{facts.sha256}</code></p>}
+        {facts?.simhash && <p>SimHash: <code>{facts.simhash}</code> · в графе не используется для оценки процента сходства.</p>}
+        {facts?.accessRights == null
+          ? <p>Права доступа не предоставлены источником.</p>
+          : facts.accessRights.length === 0 ? <p>Источник вернул пустой список прав.</p>
+            : <ul>{facts.accessRights.map((grant, index) => <li key={`${grant.principal}-${index}`}>
+              {[grant.type, grant.principal, grant.permission].filter(Boolean).join(' · ') || 'Право без описания'}
+            </li>)}</ul>}
+      </details>
     </div>
-    <p className="reference-graph-path">{focus.path}</p>
-    {!count && <p className="empty-note">В выбранном сборе прямых ссылок для этого документа не найдено.</p>}
-    {count > limit && <Paging busy={false} index={offset / limit} hasNext={offset + limit < count}
-      onBack={() => setOffset(offset - limit)} onNext={() => setOffset(offset + limit)} />}
+    <div className="graph-detail-section">
+      <h3>Оценка состояния</h3>
+      {aging ? <>
+        <p><span className="result-badge">{ageLabels[aging.status] ?? aging.status}</span>
+          {' · '}Скор старения S: {aging.s == null ? 'не рассчитан' : aging.s.toLocaleString('ru', { maximumFractionDigits: 1 })}
+        </p>
+        <p className="recommendation-muted">{usageLabel}. Значения U и S остаются неизвестными, если история обращений не подтверждена.</p>
+        <dl className="result-details">
+          <div><dt>Использование U</dt><dd>{aging.u == null ? 'Неизвестно' : aging.u.toLocaleString('ru', { maximumFractionDigits: 2 })}</dd></div>
+          <div><dt>ROT B</dt><dd>{aging.b.toLocaleString('ru', { maximumFractionDigits: 2 })}</dd></div>
+          {facts?.accessStatistics?.successfulReads != null && <div><dt>Чтения по журналу</dt><dd>
+            {new Intl.NumberFormat('ru').format(facts.accessStatistics.successfulReads)}
+            {facts.accessStatistics.coverageStart && facts.accessStatistics.coverageEnd
+              ? ` · ${date(facts.accessStatistics.coverageStart)} — ${date(facts.accessStatistics.coverageEnd)}` : ' · покрытие не указано'}
+          </dd></div>}
+        </dl>
+        {aging.signals.length > 0 && <ul className="result-signals" aria-label="Признаки оценки">
+          {aging.signals.map(signal => <li key={signal.rule}>{signalLabels[signal.rule] ?? signal.rule} · вес {signal.weight}</li>)}
+        </ul>}
+      </> : <p>Оценка старения недоступна для выбранного результата.</p>}
+      {preferred && <p className="graph-preferred-note">
+        Предпочтительный файл в группе точных копий: <code>{preferred}</code>. Он выбран по более поздней дате изменения; при равенстве — по пути.
+      </p>}
+    </div>
+  </section>
+}
+
+type GraphResponse = { runId: string; items: DocumentItem[]; edges: GraphEdge[]; complete: boolean }
+const noGraphItems: DocumentItem[] = []
+const minGraphScale = 0.04
+
+function DependencyGraphBrowser({ implId, runId, target }: { implId: string; runId: string; target: string }) {
+  const graph = useQuery<GraphResponse>(url('/api/documents/' + encodeURIComponent(implId) + '/graph', { run: runId || null }))
+  const nodes = graph.data?.items ?? noGraphItems
+  const paths = useMemo(() => new Set(nodes.map(node => node.path)), [nodes])
+  const [selectedPath, setSelectedPath] = useState(target)
+  const [relationType, setRelationType] = useState<RelationFilter>('ALL')
+  const focus = nodes.find(node => node.path === selectedPath)
+  const missingTarget = targetMissing(nodes, target, target, graph.loading)
+  const error = graph.error instanceof ApiError && runUnavailableMessage(graph.error.status)
+    ? new Error(runUnavailableMessage(graph.error.status)!) : graph.error
+  const coverageMessage = graph.data ? graphCoverageMessage(nodes.length, graph.data.complete) : null
+
+  useEffect(() => {
+    if (!graph.data) return
+    setSelectedPath(current => {
+      if (current && (paths.has(current) || current === target)) return current
+      return nodes[0]?.path ?? ''
+    })
+  }, [graph.data, nodes, paths, target])
+
+  const open = useCallback((path: string) => {
+    setSelectedPath(current => selectGraphPath(paths, path, current))
+  }, [paths])
+
+  return <section className="panel results-panel graph-browser">
+    <div className="graph-browser-heading"><div><h2>Граф выбранного сбора</h2>
+      <p className="graph-snapshot">Узлы и связи строятся по всему завершённому сбору, карточки ниже относятся к выбранному файлу.</p></div>
+      <label className="results-field">Тип связи<select value={relationType} onChange={event => setRelationType(event.target.value as RelationFilter)}>
+        <option value="ALL">Все подтверждённые связи</option>
+        <option value="DOCUMENT_REFERENCE">Явные ссылки</option>
+        <option value="IDENTICAL_CONTENT">Точные дубликаты по SHA‑256</option>
+        <option value="SHARED_IDENTIFIERS">Общие идентификаторы</option>
+        <option value="SHARED_FRAGMENTS">Общие фрагменты текста</option>
+      </select></label>
+    </div>
+    <Status {...graph} error={error} />
+    {missingTarget && <p className="action-feedback error-feedback" role="alert">Выбранный файл отсутствует в этом результате сбора.</p>}
+    {graph.data && <>
+      <p className="graph-snapshot">Сбор <code>{graph.data.runId}</code> · {nodes.length} файлов · {graph.data.edges.length} связей.</p>
+      {coverageMessage && <p className="empty-note" role="status">{coverageMessage}</p>}
+      {nodes.length > 0 && <label className="results-field graph-selected-field">Выбранный файл<select value={focus?.path ?? ''}
+        onChange={event => open(event.target.value)}>
+        {!focus && <option value="">Выберите файл</option>}
+        {nodes.map(node => <option key={node.path} value={node.path}>{node.path}</option>)}
+      </select></label>}
+      {focus && <>
+        <FileDetails focus={focus} />
+        <ReferenceGraph nodes={nodes} edges={graph.data.edges} selectedPath={focus.path}
+          relationType={relationType} onOpen={open} centerOnSelect={Boolean(target)} />
+        {!focus.needsScan && !focus.templates.some(template => template.active) &&
+          <ArchiveButton key={focus.path} implId={implId} path={focus.path} />}
+      </>}
+      {nodes.length === 0 && <p className="empty-note">{coverageMessage}</p>}
+    </>}
+  </section>
+}
+
+function ReferenceGraph({ nodes, edges, selectedPath, relationType, onOpen, centerOnSelect }: {
+  nodes: DocumentItem[]; edges: GraphEdge[]; selectedPath: string; relationType: RelationFilter; onOpen: (path: string) => void
+  centerOnSelect: boolean
+}) {
+  const marker = 'graph-arrow-' + useId().replace(/:/g, '')
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
+  const previousSelection = useRef(selectedPath)
+  const initialCenterPending = useRef(centerOnSelect)
+  const [viewport, setViewport] = useState({ width: 0, height: 620 })
+  const [view, setView] = useState({ scale: 1, x: 0, y: 0 })
+  const paths = useMemo(() => new Set(nodes.map(node => node.path)), [nodes])
+  const allEdges = useMemo(() => uniqueGraphEdges(edges, paths), [edges, paths])
+  const visibleEdges = useMemo(() => graphEdgesForFilter(allEdges, relationType), [allEdges, relationType])
+  const layout = useMemo(() => layoutGraph(nodes, allEdges), [nodes, allEdges])
+  const latestView = useRef({ layout, viewport, view })
+  useEffect(() => { latestView.current = { layout, viewport, view } }, [layout, viewport, view])
+
+  const fit = useCallback(() => {
+    if (!layout.width || !layout.height || !viewport.width || !viewport.height) return
+    const scale = Math.max(minGraphScale, Math.min(1, viewport.width / layout.width, viewport.height / layout.height) * .9)
+    setView({ scale, x: (viewport.width - layout.width * scale) / 2, y: (viewport.height - layout.height * scale) / 2 })
+  }, [layout, viewport])
+
+  useEffect(() => {
+    const element = viewportRef.current
+    if (!element) return
+    const measure = () => setViewport({ width: element.clientWidth, height: element.clientHeight })
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => { fit() }, [fit])
+  useEffect(() => {
+    const current = latestView.current
+    const point = current.layout.positions.get(selectedPath)
+    const changed = previousSelection.current && previousSelection.current !== selectedPath
+    if (point && current.viewport.width && current.viewport.height && (changed || initialCenterPending.current)) {
+      setView(value => ({ ...value, ...centerGraphPoint(point, current.viewport.width, current.viewport.height, value.scale) }))
+      initialCenterPending.current = false
+    }
+    previousSelection.current = selectedPath
+  }, [selectedPath, layout, viewport])
+
+  const beginPan = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || (event.target as HTMLElement).closest('.graph-node-button')) return
+    drag.current = { x: event.clientX, y: event.clientY, panX: view.x, panY: view.y }
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+  const movePan = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!drag.current) return
+    setView(value => ({ ...value, x: drag.current!.panX + event.clientX - drag.current!.x,
+      y: drag.current!.panY + event.clientY - drag.current!.y }))
+  }
+  const endPan = () => { drag.current = null }
+  const zoomWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    const rect = event.currentTarget.getBoundingClientRect()
+    const anchorX = event.clientX - rect.left
+    const anchorY = event.clientY - rect.top
+    setView(current => {
+      const scale = Math.max(minGraphScale, Math.min(2.5, current.scale * (event.deltaY < 0 ? 1.08 : 1 / 1.08)))
+      const ratio = scale / current.scale
+      return { scale, x: anchorX - (anchorX - current.x) * ratio, y: anchorY - (anchorY - current.y) * ratio }
+    })
+  }
+  const zoom = (direction: -1 | 1) => setView(current => zoomGraphView(current, viewport.width, viewport.height,
+    Math.max(minGraphScale, Math.min(2.5, current.scale * (direction > 0 ? 1.15 : 1 / 1.15)))))
+  const filename = (path: string) => path.slice(path.lastIndexOf('/') + 1)
+  const selectedMatches = visibleEdges.filter(edge => !edge.directed
+    && (edge.fromPath === selectedPath || edge.toPath === selectedPath))
+  const selectedReferences = visibleEdges.filter(edge => edge.directed
+    && (edge.fromPath === selectedPath || edge.toPath === selectedPath))
+  const parallelOffsets = new Map<string, number[]>()
+  visibleEdges.forEach((edge, index) => {
+    const pair = [edge.fromPath, edge.toPath].sort().join('\u0000')
+    parallelOffsets.set(pair, [...(parallelOffsets.get(pair) ?? []), index])
+  })
+
+  const edgePath = (edge: GraphEdge) => {
+    const from = layout.positions.get(edge.fromPath)
+    const to = layout.positions.get(edge.toPath)
+    if (!from || !to) return ''
+    const dx = to.x - from.x, dy = to.y - from.y
+    const length = Math.max(1, Math.hypot(dx, dy))
+    const ux = dx / length, uy = dy / length
+    const boundary = Math.min(94 / Math.max(.001, Math.abs(ux)), 31 / Math.max(.001, Math.abs(uy)))
+    const sx = from.x + ux * boundary, sy = from.y + uy * boundary
+    const ex = to.x - ux * boundary, ey = to.y - uy * boundary
+    const pair = [edge.fromPath, edge.toPath].sort().join('\u0000')
+    const offsets = parallelOffsets.get(pair) ?? [0]
+    const index = offsets.indexOf(visibleEdges.indexOf(edge))
+    const curve = (index - (offsets.length - 1) / 2) * 18
+    const cx = (sx + ex) / 2 - uy * curve
+    const cy = (sy + ey) / 2 + ux * curve
+    return curve ? `M ${sx} ${sy} Q ${cx} ${cy} ${ex} ${ey}` : `M ${sx} ${sy} L ${ex} ${ey}`
+  }
+
+  return <figure className="reference-graph">
+    <div className="graph-controls" aria-label="Управление графом">
+      <button type="button" className="button button-light" aria-label="Уменьшить масштаб" onClick={() => zoom(-1)}><ZoomOut size={15} /></button>
+      <span aria-live="polite">{Math.round(view.scale * 100)}%</span>
+      <button type="button" className="button button-light" aria-label="Увеличить масштаб" onClick={() => zoom(1)}><ZoomIn size={15} /></button>
+      <button type="button" className="button button-light" onClick={fit}><Maximize2 size={14} /> Вписать граф</button>
+      <small>{nodes.length} узлов · {visibleEdges.length} связей · прокрутка меняет масштаб · перетаскивайте поле</small>
+    </div>
+    <div className="reference-graph-canvas graph-network-viewport" ref={viewportRef}
+      onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan} onWheel={zoomWheel}>
+      <div className="graph-network-scene" style={{ width: layout.width, height: layout.height,
+        transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}>
+        <svg className="graph-network-svg" width={layout.width} height={layout.height}
+          viewBox={`0 0 ${layout.width} ${layout.height}`} role="group" aria-label="Сеть документов и подтверждённых связей">
+          <defs><marker id={marker} markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+            <path d="M 0 0 L 10 4 L 0 8 z" fill="#6e8b4c" />
+          </marker></defs>
+          {visibleEdges.map(edge => {
+            const connected = edge.fromPath === selectedPath || edge.toPath === selectedPath
+            return <path key={`${edge.kind}-${edge.fromPath}-${edge.toPath}`} d={edgePath(edge)}
+              className={`graph-network-edge graph-edge-${edge.kind.toLowerCase()}${connected ? ' is-connected' : ''}`}
+              markerEnd={edge.directed ? `url(#${marker})` : undefined}>
+              <title>{edge.directed ? 'Направленная явная ссылка' : relationLabel(edge.kind as RelationKind, edge.sharedFragments)}
+                {' · '}{filename(edge.fromPath)}{edge.directed ? ' → ' : ' — '}{filename(edge.toPath)}</title>
+            </path>
+          })}
+          {nodes.map(node => {
+            const point = layout.positions.get(node.path)
+            if (!point) return null
+            const linked = visibleEdges.some(edge => edge.fromPath === node.path || edge.toPath === node.path)
+            return <foreignObject key={node.path} x={point.x - 94} y={point.y - 31} width="188" height="62"
+              className={`graph-network-node${node.path === selectedPath ? ' is-selected' : ''}${linked ? '' : ' is-isolated'}`}>
+              <button type="button" className="graph-node-button"
+                aria-pressed={node.path === selectedPath} title={node.path} onClick={() => onOpen(node.path)}>
+                <File size={15} aria-hidden="true" /><span>{filename(node.path)}</span>
+              </button>
+            </foreignObject>
+          })}
+        </svg>
+      </div>
+    </div>
+    <p className="graph-network-caption">Каждый узел — файл этого сбора. Явные ссылки направлены; остальные линии показывают совпадение данных.</p>
+    {selectedReferences.length > 0 && <section className="graph-evidence">
+      <h3>Основания явных ссылок выбранного файла</h3>
+      {selectedReferences.map(edge => <div className="graph-evidence-row" key={`${edge.fromPath}-${edge.toPath}`}>
+        <strong>{edge.fromPath === selectedPath ? 'Выбранный файл ссылается на' : 'На выбранный файл ссылается'}
+          {' '}{filename(edge.fromPath === selectedPath ? edge.toPath : edge.fromPath)}</strong>
+        <small>Алгоритм: {edge.algorithm}</small>
+        {edge.evidence.map((proof, index) => <small key={`${proof.kind}-${index}`}>
+          {referenceProofLabel(proof.kind)}: <code>{proof.value}</code>
+        </small>)}
+      </div>)}
+    </section>}
     <section className="related-documents">
-      <h3>Косвенные связи</h3>
-      {related.length === 0 && <small>Совпадений по содержимому не найдено.</small>}
-      {related.map(link => <button type="button" className="related-document" key={link.path} onClick={() => onOpen(link.path)}>
-        <File size={15} /><span><strong>{filename(link.path)}</strong><small>{link.path}</small></span>
-        <span className="result-badge">{link.kind === 'IDENTICAL_CONTENT' ? 'Точная копия'
-          : (link.kind === 'SHARED_IDENTIFIERS' ? 'Общих идентификаторов' : 'Общих фрагментов') + ' · ' + link.sharedFragments}</span>
-      </button>)}
+      <h3>Совпадения содержимого выбранного файла</h3>
+      {selectedMatches.length === 0 && <small>В этом сборе у выбранного файла не найдено точных копий, общих идентификаторов или фрагментов.</small>}
+      {selectedMatches.map(edge => {
+        const path = edge.fromPath === selectedPath ? edge.toPath : edge.fromPath
+        return <article className="related-document" key={`${edge.kind}-${edge.fromPath}-${edge.toPath}`}>
+          <File size={15} /><div className="related-document-copy"><strong>{filename(path)}</strong><small>{path}</small>
+            <span className="result-badge">{relationLabel(edge.kind as RelationKind, edge.sharedFragments)}</span>
+            <small>{edge.basis}</small>
+            {edge.kind === 'IDENTICAL_CONTENT' && <small>Связь не означает, что файл нужно удалять.</small>}
+          </div>
+          <button type="button" className="button button-light" onClick={() => onOpen(path)}>Открыть</button>
+        </article>
+      })}
     </section>
   </figure>
 }
@@ -314,11 +588,24 @@ export function GraphPage({ items, implId, runId, target, onImpl, onRun }: {
   items: Connection[]; implId: string; runId: string; target: string; onImpl: (id: string) => void; onRun: (id: string) => void
 }) {
   return <><Heading title="Граф" tail="зависимостей." />
+    <section className="graph-intro" aria-label="О графе">
+      <Info size={18} /><p>Граф показывает ссылки, точные копии и совпадения найденных фрагментов в одном завершённом сборе.
+        Общие фрагменты не доказывают бизнес-зависимость, а связь сама по себе не означает, что файл нужно удалять.</p>
+    </section>
+    <section className="graph-legend" aria-label="Легенда графа">
+      <strong>Как читать граф</strong>
+      <span><i className="legend-arrow" />Направленная явная ссылка в документе</span>
+      <span><i className="legend-exact" />Точный дубликат: совпадает SHA‑256</span>
+      <span><i className="legend-shared" />Общие идентификаторы или текстовые фрагменты</span>
+      <span><i className="legend-single" />Файл без найденных связей</span>
+      <small>SimHash собирается, но сейчас не используется для процента сходства. Почти-дубликаты отдельно не рассчитываются.</small>
+    </section>
     <section className="panel results-panel"><div className="results-toolbar">
       <ConnectionPicker items={items} value={implId} onChange={onImpl} />
       <RunPicker key={implId} implId={implId} value={runId} onChange={onRun} completedOnly latestByDefault />
     </div></section>
-    {implId && <DocumentBrowser key={JSON.stringify([implId, runId, target])} implId={implId} runId={runId} graph target={target} />}
+    {!implId && <p className="empty-note">Выберите файловое или S3‑подключение, чтобы открыть граф выбранного сбора.</p>}
+    {implId && <DependencyGraphBrowser key={JSON.stringify([implId, runId, target])} implId={implId} runId={runId} target={target} />}
   </>
 }
 
