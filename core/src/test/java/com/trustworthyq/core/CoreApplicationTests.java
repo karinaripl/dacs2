@@ -3,6 +3,8 @@ package com.trustworthyq.core;
 import com.trustworthyq.core.collection.documents.DocumentIndex;
 import com.trustworthyq.core.collection.documents.DocumentTemplates;
 import com.trustworthyq.core.collection.documents.FilesystemArchive;
+import com.trustworthyq.core.collection.recommendations.Recommendation;
+import com.trustworthyq.core.collection.recommendations.RecommendationDecisionService;
 import com.trustworthyq.core.collection.repository.AgentResponseRepository;
 import com.trustworthyq.core.collection.service.CollectionService;
 import com.trustworthyq.core.source.s3.S3Archive;
@@ -37,6 +39,7 @@ class CoreApplicationTests {
     @Autowired DocumentTemplates templates;
     @Autowired DocumentIndex documents;
     @Autowired CollectionService collections;
+    @Autowired RecommendationDecisionService recommendationDecisions;
     @Autowired S3Archive archive;
     @Autowired ImplService implementations;
     @Autowired TransactionalOperator transaction;
@@ -64,20 +67,23 @@ class CoreApplicationTests {
         assertThat(edited).isNotNull();
         assertThat(edited.id()).isEqualTo(template.id());
         assertThat(templates.list(owner).collectList().block(WAIT)).containsExactly(edited);
+        Instant auditRead = Instant.now().minusSeconds(60);
+        Instant auditStart = auditRead.minus(Duration.ofDays(10));
+        Instant auditEnd = auditRead.plusSeconds(30);
         responses.start(run, owner, impl).then(responses.save("""
                 {"requestId":"%s","id":"%s","batchIndex":0,"status":"BATCH","items":[
                   {"path":"s3://docs/contracts/a.pdf","pii":{"status":"REVIEW_REQUIRED"},
-                   "accessStatistics":{"lastReadTime":"%s"},
+                   "accessStatistics":{"successfulReads":1,"lastReadTime":"%s","coverageStart":"%s","coverageEnd":"%s","quality":"VERIFIED","qualityReason":"AUDIT_COVERAGE_CONFIRMED_COMPLETE_BY_SOURCE"},
                    "documentEvidence":{"references":[],"explicitLinks":[],"evaluatedRules":[],"matchingRules":[],"complete":true,"text":true,"eTag":"abc"}},
                   {"path":"s3://docs/no-usage.txt",
                    "documentEvidence":{"references":[],"explicitLinks":[],"evaluatedRules":[],"matchingRules":[],"complete":true,"text":true}},
-                  {"path":"s3://docs/report.md","accessStatistics":{"lastReadTime":"%s"},
+                  {"path":"s3://docs/report.md","accessStatistics":{"successfulReads":1,"lastReadTime":"%s","coverageStart":"%s","coverageEnd":"%s","quality":"VERIFIED","qualityReason":"AUDIT_COVERAGE_CONFIRMED_COMPLETE_BY_SOURCE"},
                    "documentEvidence":{"references":["contracts/a.pdf"],"explicitLinks":["contracts/a.pdf"],
                    "evaluatedRules":[],"matchingRules":[],"complete":true,"text":true,"eTag":"def"}},
-                  {"path":"s3://docs/reviewed.md","accessStatistics":{"lastReadTime":"%s"},
+                  {"path":"s3://docs/reviewed.md","accessStatistics":{"successfulReads":1,"lastReadTime":"%s","coverageStart":"%s","coverageEnd":"%s","quality":"VERIFIED","qualityReason":"AUDIT_COVERAGE_CONFIRMED_COMPLETE_BY_SOURCE"},
                    "documentEvidence":{"references":[],"explicitLinks":[],"evaluatedRules":[],"matchingRules":[],"complete":true,"text":true}}]}
-                """.formatted(run, impl, Instant.now().minusSeconds(60), Instant.now().minusSeconds(60),
-                Instant.now().minusSeconds(60)))).then(responses.save("""
+                """.formatted(run, impl, auditRead, auditStart, auditEnd, auditRead, auditStart, auditEnd,
+                auditRead, auditStart, auditEnd))).then(responses.save("""
                 {"requestId":"%s","id":"%s","batchIndex":1,"status":"COMPLETED","items":[]}
                 """.formatted(run, impl))).block(WAIT);
 
@@ -124,8 +130,9 @@ class CoreApplicationTests {
                  "creationTime":"2020-01-01T00:00:00Z","modificationTime":"2024-01-01T00:00:00Z",
                  "lastAccessTime":"%s","owner":{"id":"sid-1","displayName":"Owner One"},
                  "accessRights":[{"type":"CanonicalUser","principal":"sid-1","permission":"READ"}],
-                 "sha256":"same-hash","simhash":"0123456789abcdef",
-                 "accessStatistics":{"successfulReads":3,"lastReadTime":"%s","coverageStart":"%s","coverageEnd":"%s"},
+                 "sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","simhash":"0123456789abcdef","sourceVersionId":"report-version-1",
+                 "accessStatistics":{"successfulReads":3,"lastReadTime":"%s","coverageStart":"%s","coverageEnd":"%s","quality":"VERIFIED","qualityReason":"AUDIT_COVERAGE_CONFIRMED_COMPLETE_BY_SOURCE",
+                   "evidenceIds":["sha256:read-event-1"],"lastReadEvidenceId":"sha256:read-event-1"},
                  "documentEvidence":{"references":["appendix.md"],"explicitLinks":["appendix.md"],
                    "evaluatedRules":[],"matchingRules":[],"complete":true,"text":true,"eTag":"report-v1","textFingerprints":[]}},
                 {"path":"s3://docs/appendix.md","extension":"md","sizeBytes":512,
@@ -133,9 +140,13 @@ class CoreApplicationTests {
                  "documentEvidence":{"references":[],"explicitLinks":[],"evaluatedRules":[],"matchingRules":[],
                    "complete":true,"text":true,"eTag":"appendix-v1","textFingerprints":[]}},
                 {"path":"s3://docs/report-copy.md","extension":"md","sizeBytes":1024,
-                 "modificationTime":"2025-01-01T00:00:00Z","sha256":"same-hash",
+                 "modificationTime":"2025-01-01T00:00:00Z","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                  "documentEvidence":{"references":[],"explicitLinks":[],"evaluatedRules":[],"matchingRules":[],
-                   "complete":true,"text":true,"eTag":"copy-v1","textFingerprints":[]}}
+                   "complete":true,"text":true,"eTag":"copy-v1","textFingerprints":[]}},
+                {"path":"s3://docs/unknown-hash.md","extension":"md","sizeBytes":512,
+                 "modificationTime":"2025-01-01T00:00:00Z",
+                 "documentEvidence":{"references":[],"explicitLinks":[],"evaluatedRules":[],"matchingRules":[],
+                   "complete":true,"text":true,"eTag":"unknown-hash-v1","textFingerprints":[]}}
                 """.formatted(readAt, readAt, coverageStart, coverageEnd));
 
         saveGraphRun(newRun, owner, impl, """
@@ -183,11 +194,51 @@ class CoreApplicationTests {
             assertThat(facts.accessStatistics().successfulReads()).isEqualTo(3L);
         });
         assertThat(report.aging().u()).isEqualTo(.1);
+        var trace = report.aging().evidence().trace();
+        assertThat(trace.metrics().getFirst().inputs())
+                .filteredOn(fact -> "last-read-time".equals(fact.id()))
+                .singleElement().satisfies(fact -> assertThat(fact.evidenceIds())
+                        .containsExactly("S3_AUDIT_EVENT:s3://docs/report.md:sha256:read-event-1"));
+        assertThat(trace.metrics().get(1).inputs()).filteredOn(fact -> !"newer-exact-duplicate".equals(fact.id()))
+                .allSatisfy(fact -> assertThat(fact.evidenceIds())
+                        .containsExactly("S3_VERSION:s3://docs/report.md:report-version-1"));
+        assertThat(trace.metrics().get(1).inputs())
+                .filteredOn(fact -> "newer-exact-duplicate".equals(fact.id()))
+                .singleElement().satisfies(fact -> assertThat(fact.evidenceIds())
+                        .containsExactly("COLLECTION_HASH_GROUP:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "NEWER_DUPLICATE_RELATION:s3://docs/report.md:s3://docs/report-copy.md"));
+        var unknownDuplicateAssessment = historical.page("s3://docs/unknown-hash.md", "graph", 0, 5)
+                .items().getFirst().aging();
+        assertThat(unknownDuplicateAssessment.evidence().limitations()).contains("EXACT_DUPLICATE_UNKNOWN");
+        assertThat(unknownDuplicateAssessment.evidence().trace().metrics().get(1).inputs())
+                .filteredOn(fact -> "newer-exact-duplicate".equals(fact.id()))
+                .singleElement().satisfies(fact -> assertThat(fact.confidence())
+                        .isEqualTo(com.trustworthyq.core.collection.scoring.AgingCalculator.ConfidenceState.INCOMPLETE));
 
         var serialized = json.readTree(json.writeValueAsString(oldPage));
         assertThat(serialized.path("runId").asString()).isEqualTo(oldRun.toString());
         assertThat(serialized.path("items").get(0).path("referenceEdges").get(0).path("algorithm").asString())
                 .isEqualTo("DOCUMENT_REFERENCE_EXTRACTION_V1");
+        assertThat(serialized.at("/items/0/aging/evidence/trace/metrics/0/inputs/2/evidenceIds/0").asString())
+                .isEqualTo("S3_AUDIT_EVENT:s3://docs/report.md:sha256:read-event-1");
+
+        var recommendationPage = recommendationDecisions.page(owner, oldRun,
+                com.trustworthyq.core.collection.recommendations.RecommendationDecision.Status.PENDING, null,
+                Recommendation.Sort.SIGNIFICANCE, 0, 100).block(WAIT);
+        assertThat(recommendationPage).isNotNull();
+        assertThat(recommendationPage.items()).extracting(Recommendation::type)
+                .as("recommendation types for the duplicate fixture").contains(Recommendation.Type.REMOVE_DUPLICATES);
+        var duplicateCard = recommendationPage.items().stream()
+                .filter(item -> item.type() == Recommendation.Type.REMOVE_DUPLICATES).findFirst().orElseThrow();
+        var recommendationDetail = recommendationDecisions.detail(owner, oldRun, duplicateCard.id()).block(WAIT);
+        assertThat(recommendationDetail).isNotNull();
+        assertThat(recommendationDetail.objects()).allSatisfy(object ->
+                assertThat(object.calculationTrace()).isNotNull().satisfies(objectTrace ->
+                        assertThat(objectTrace.metrics()).extracting(metric -> metric.metric())
+                                .contains("U", "B", "S")));
+        var serializedRecommendation = json.readTree(json.writeValueAsString(recommendationDetail));
+        assertThat(serializedRecommendation.at("/objects/0/calculationTrace/metrics/0/metric").asString())
+                .isEqualTo("U");
         assertThatThrownBy(() -> documents.load(UUID.randomUUID(), impl, null).block(WAIT))
                 .hasMessageContaining("Impl not found");
     }
