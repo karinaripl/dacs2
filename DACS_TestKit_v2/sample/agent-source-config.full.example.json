@@ -1,0 +1,16 @@
+{
+  "endpoint": "http://localhost:9000",
+  "region": "us-east-1",
+  "bucket": "dacs-v2-data-example",
+  "prefix": "dacs-fixture-v2/",
+  "accessKey": "<YOUR_ACCESS_KEY>",
+  "secretKey": "<YOUR_SECRET_KEY>",
+  "sessionToken": null,
+  "archiveBucket": "dacs-v2-archive-example",
+  "auditLog": {
+    "bucket": "dacs-v2-audit-example",
+    "key": "dacs-fixture-v2/minio_audit_full.jsonl",
+    "coverageStart": "2025-10-21T07:54:29Z",
+    "coverageEnd": "2026-11-25T05:54:29Z"
+  }
+}

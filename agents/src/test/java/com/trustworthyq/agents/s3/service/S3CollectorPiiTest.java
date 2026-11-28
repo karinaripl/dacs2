@@ -47,6 +47,7 @@ class S3CollectorPiiTest {
                 } else {
                     getCount.incrementAndGet();
                     exchange.getResponseHeaders().add("Content-Type", "text/plain; charset=utf-8");
+                    exchange.getResponseHeaders().add("x-amz-version-id", "fixture-version-1");
                     exchange.sendResponseHeaders(200, body.length);
                     exchange.getResponseBody().write(body);
                 }
@@ -67,6 +68,9 @@ class S3CollectorPiiTest {
                         .collect(config, items::add);
                 assertThat(getCount.get()).isEqualTo(items.size());
                 assertThat(items.getLast().sha256()).isEqualTo(sha256);
+                assertThat(items.getLast().sourceVersionId()).isEqualTo("fixture-version-1");
+                assertThat(items.getLast().accessStatistics().quality()).isEqualTo("NOT_PROVIDED");
+                assertThat(items.getLast().accessStatistics().successfulReads()).isZero();
             }
             assertThat(getCount.get()).isEqualTo(2);
             assertThat(items.getFirst().pii().status()).isEqualTo(PiiResult.Status.DETECTED);
