@@ -14,6 +14,7 @@ import reactor.core.publisher.Mono;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Map;
+import java.util.List;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -42,6 +43,14 @@ public class RecommendationDecisionService {
                 return RecommendationService.page(run, queue.latest(), cards, status, type, sort, offset, limit);
             });
         });
+    }
+
+    /** Reuses the existing bounded recommendation analysis and returns only duplicate-related findings. */
+    public Mono<List<Detail>> duplicateFindings(UUID owner, UUID run) {
+        return recommendations.queue(owner, run).map(queue -> queue.entries().stream()
+                .filter(detail -> detail.recommendation().type() == Type.REMOVE_DUPLICATES
+                        || detail.recommendation().type() == Type.REVIEW_SIMILAR_FILES)
+                .toList());
     }
 
     public Mono<Detail> detail(UUID owner, UUID run, UUID id) {

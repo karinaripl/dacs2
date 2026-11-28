@@ -3,6 +3,8 @@ package com.trustworthyq.core.ai.service.impl;
 import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Deterministic intent hints and execution limits for one LLM research turn. */
 public final class ResearchPlanner {
@@ -24,11 +26,19 @@ public final class ResearchPlanner {
             return plan(Intent.DEPENDENCIES, prompt, "получить evidence точного файла", "выполнить getDependencyResearch",
                     "разделить прямые ссылки и транзитивные пути; проверить полноту и циклы");
         }
+        if (isDuplicateCollectionRequest(prompt)) {
+            return plan(Intent.DUPLICATES, prompt, "получить группы точных и потенциально похожих документов из рекомендаций Core",
+                    "показать число групп, документы, доказательства совпадений и ограничения устранения избыточности");
+        }
         if (containsAny(text, "сравн", "похож", "дубликат", "верси", "compare", "duplicate", "similar")) {
             return plan(Intent.COMPARISON, prompt, "вызвать compareFiles для двух указанных файлов",
                     "сверить метаданные каждого файла через getFileEvidence при необходимости",
                     "сравнить только доступные SHA-256, связи и текстовые отпечатки",
                     "отделить точную идентичность от сходства и возможной версии");
+        }
+        if (isSingleDocumentAnalysis(prompt)) {
+            return plan(Intent.DOCUMENT_ANALYSIS, prompt, "однократно вызвать getFileEvidence для указанного документа",
+                    "объяснить состояние, U/B/S, аудит и рекомендацию только по полученным доказательствам");
         }
         if (containsAny(text, "аудит", "использован", "читал", "чтени", "актив", "usage", "audit")) {
             return plan(Intent.USAGE_HISTORY, prompt, "получить getFileEvidence", "проверить качество и период аудита",
@@ -40,6 +50,48 @@ public final class ResearchPlanner {
         }
         return plan(Intent.DOCUMENT, prompt, "получить getFileEvidence для точного файла",
                 "сверить заключение с доказательствами и ограничениями");
+    }
+
+    public static boolean isAggregateCollectionRequest(String prompt) {
+        String text = prompt == null ? "" : prompt.toLowerCase(Locale.ROOT);
+        boolean generalAnalysis = containsAny(text, "проанализируй сбор", "проанализировать сбор",
+                "проанализируй весь сбор", "проанализируй последний сбор", "проанализировать последний сбор",
+                "анализ сбора", "анализ последнего сбора", "анализируй сбор", "сбор целиком",
+                "сводка по сбору", "сводка сбора", "сводка последнего сбора");
+        boolean requiresResearch = containsAny(text, "файл", "документ", "назван", "имена", "список",
+                "перечисли", "путь к", "конкретн", "связ", "зависим", "ссыл", "сравн",
+                "дубликат", "аудит", "истори", "объясни для", "по каждому");
+        return generalAnalysis && !requiresResearch;
+    }
+
+    public static boolean isDuplicateCollectionRequest(String prompt) {
+        String text = prompt == null ? "" : prompt.toLowerCase(Locale.ROOT);
+        boolean asksForGroups = containsAny(text, "найди дубликат", "найти дубликат", "поиск дубликат",
+                "дубликаты документов", "duplicate documents");
+        boolean collectionScope = containsAny(text, "выбранном сборе", "в сборе", "сбора", "collection");
+        return asksForGroups && collectionScope;
+    }
+
+    public static boolean isSingleDocumentAnalysis(String prompt) {
+        String text = prompt == null ? "" : prompt.toLowerCase(Locale.ROOT);
+        boolean identifiesDocument = text.matches("(?s).*\\b[a-z0-9а-яё_ .-]+\\.(pdf|docx?|xlsx?|pptx?|txt|csv|json|xml|md)\\b.*")
+                || containsAny(text, "документ ", "файл ", "документе ", "файле ");
+        boolean asksForAnalysis = containsAny(text, "проанализируй", "проанализировать", "анализируй", "объясни", "обоснуй")
+                && containsAny(text, "состояни", "показател", "оценк", "истори", "использован", "рекомендац", "u, b", "u b s");
+        return identifiesDocument && asksForAnalysis;
+    }
+
+    public static String documentReference(String prompt) {
+        return documentReferences(prompt).stream().findFirst().orElse(null);
+    }
+
+    public static List<String> documentReferences(String prompt) {
+        if (prompt == null) return List.of();
+        Matcher matcher = Pattern.compile("(?iu)(?:[\\p{L}\\p{N}_.-]+/)*[\\p{L}\\p{N}_.-]+\\.(?:pdf|docx?|xlsx?|pptx?|txt|csv|json|xml|md)\\b")
+                .matcher(prompt);
+        List<String> references = new java.util.ArrayList<>();
+        while (matcher.find()) references.add(matcher.group().replace('\\', '/'));
+        return List.copyOf(references);
     }
 
     private static Plan plan(Intent intent, String prompt, String... steps) {
@@ -54,7 +106,7 @@ public final class ResearchPlanner {
         return false;
     }
 
-    public enum Intent { COLLECTION, DOCUMENT, USAGE_HISTORY, DEPENDENCIES, COMPARISON, RETENTION }
+    public enum Intent { COLLECTION, DOCUMENT, DOCUMENT_ANALYSIS, DUPLICATES, USAGE_HISTORY, DEPENDENCIES, COMPARISON, RETENTION }
 
     public record Plan(Intent intent, List<String> steps, List<ResearchSkillCatalog.Skill> skills) {
         public Plan {

@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 
 @Service
@@ -157,14 +158,15 @@ public class CollectionService {
                         .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.NOT_FOUND, "Collection run not found")))))
                 .flatMap(run -> documents.loadWithSimilarity(ownerId, run.implementationId(), requestId))
                 .map(index -> {
-                    var file = index.fileData(path)
+                    String resolvedPath = resolveFilePath(index, path);
+                    var file = index.fileData(resolvedPath)
                             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "File not found in collection"));
                     var relations = file.relations();
                     var facts = file.facts();
                     var access = facts == null ? null : facts.accessStatistics();
                     var owner = facts == null ? null : facts.owner();
                     var assessment = file.aging();
-                    var metadata = new FileEvidenceMetadata(path,
+                    var metadata = new FileEvidenceMetadata(resolvedPath,
                             facts == null ? null : facts.extension(), facts == null ? null : facts.sizeBytes(),
                             facts == null ? null : facts.creationTime(), facts == null ? null : facts.modificationTime(),
                             facts == null ? null : facts.lastAccessTime(), facts == null ? null : facts.sha256(),
@@ -184,6 +186,31 @@ public class CollectionService {
                             relations.retentionRuleCount(), relations.retentionRulesComplete(), relations.scanPending(),
                             List.copyOf(limitations));
                 });
+    }
+
+    private static String resolveFilePath(DocumentIndex.Index index, String requestedPath) {
+        if (requestedPath == null || requestedPath.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Укажите имя или путь документа");
+        }
+        String requested = requestedPath.trim().replace('\\', '/');
+        var files = index.nodes().keySet();
+        if (files.contains(requested)) return requested;
+        String suffix = requested.startsWith("/") ? requested.substring(1) : requested;
+        List<String> matches = files.stream().filter(candidate -> candidate.equals(suffix)
+                || candidate.endsWith("/" + suffix)
+                || candidate.substring(candidate.lastIndexOf('/') + 1).equals(suffix)).toList();
+        if (matches.size() == 1) return matches.getFirst();
+        if (matches.size() > 1) {
+            throw new DocumentLookupException(HttpStatus.BAD_REQUEST,
+                    "Найдено несколько документов с таким именем. Укажите полный путь к нужному документу.");
+        }
+        throw new DocumentLookupException(HttpStatus.NOT_FOUND, "Документ не найден в выбранном сборе. Проверьте имя или путь.");
+    }
+
+    public static final class DocumentLookupException extends ResponseStatusException {
+        private DocumentLookupException(HttpStatus status, String reason) {
+            super(status, reason);
+        }
     }
 
     public Mono<DocumentIndex.DependencyResearch> dependencyResearch(UUID ownerId, UUID requestId,
@@ -227,6 +254,7 @@ public class CollectionService {
         Map<String, Long> hashes = new HashMap<>();
         long totalSize = 0, unknownSize = 0, knownUsage = 0, unknownUsage = 0;
         long active = 0, cooling = 0, obsolete = 0, insufficient = 0, piiFiles = 0;
+        Map<String, Long> insufficientReasons = new TreeMap<>();
         for (var file : index.collectionFileData()) {
             var facts = file.facts();
             if (facts != null && facts.sizeBytes() != null) totalSize += Math.max(0, facts.sizeBytes()); else unknownSize++;
@@ -234,12 +262,17 @@ public class CollectionService {
             if (hash != null && !hash.isBlank() && !emptyHash.equalsIgnoreCase(hash)) hashes.merge(hash, 1L, Long::sum);
             Assessment assessment = file.aging();
             if (assessment == null || assessment.u() == null) unknownUsage++; else knownUsage++;
-            if (assessment == null) insufficient++;
-            else switch (assessment.status()) {
+            if (assessment == null) {
+                insufficient++;
+                insufficientReasons.merge("Для документа не удалось получить данные оценки.", 1L, Long::sum);
+            } else switch (assessment.status()) {
                 case "ACTIVE" -> active++;
                 case "COOLING" -> cooling++;
                 case "OBSOLETE" -> obsolete++;
-                default -> insufficient++;
+                default -> {
+                    insufficient++;
+                    insufficientReasons.merge(insufficientReasonLabel(assessment.usageReason()), 1L, Long::sum);
+                }
             }
             String pii = assessment == null ? null : assessment.piiStatus();
             if ("DETECTED".equals(pii) || "REVIEW_REQUIRED".equals(pii) || "PARTIAL".equals(pii) || "ERROR".equals(pii)) piiFiles++;
@@ -259,7 +292,36 @@ public class CollectionService {
         return new CollectionSummary(collectedObjectCount, totalSize, unknownSize + omittedObjects, omittedObjects, knownUsage,
                 unknownUsage, active, cooling, obsolete, insufficient, duplicateGroups, duplicateFiles,
                 potentialMatches, piiFiles, index.complete() && omittedObjects == 0,
-                graph.complete() && omittedObjects == 0, List.copyOf(limitations));
+                graph.complete() && omittedObjects == 0, List.copyOf(limitations),
+                percentage(active, collectedObjectCount), percentage(cooling, collectedObjectCount),
+                percentage(obsolete, collectedObjectCount), percentage(insufficient, collectedObjectCount),
+                insufficientReasons.entrySet().stream()
+                        .map(entry -> new DataLimitReason(entry.getKey(), entry.getValue())).toList());
+    }
+
+    private static double percentage(long count, long total) {
+        return total <= 0 ? 0 : Math.round(count * 1000.0 / total) / 10.0;
+    }
+
+    private static String insufficientReasonLabel(String reason) {
+        if (reason == null || reason.isBlank()) return "Причина оценки не указана в данных источника.";
+        return switch (reason) {
+            case "AUDIT_LOG_NOT_PROVIDED" -> "Источник не предоставил журнал обращений к документам.";
+            case "AUDIT_COVERAGE_NOT_DECLARED" -> "Источник не указал период, который охватывает журнал обращений.";
+            case "AUDIT_COVERAGE_NOT_VERIFIED" -> "Полнота журнала обращений не подтверждена.";
+            case "AUDIT_STREAM_INTERRUPTED" -> "Получение журнала обращений было прервано.";
+            case "AUDIT_LOG_UNAVAILABLE" -> "Журнал обращений недоступен.";
+            case "AUDIT_EVENTS_INVALID" -> "В журнале есть некорректные записи.";
+            case "AUDIT_COVERAGE_INVALID" -> "Период журнала отсутствует или задан некорректно.";
+            case "AUDIT_READ_COUNT_MISSING" -> "В журнале отсутствует достоверное количество обращений.";
+            case "AUDIT_READ_STATISTICS_INCONSISTENT" -> "Статистика обращений противоречива.";
+            case "AUDIT_READ_OUTSIDE_COVERAGE" -> "Последнее обращение находится вне заявленного периода журнала.";
+            case "AUDIT_COVERAGE_STALE" -> "Журнал не охватывает актуальный период наблюдения.";
+            case "NO_APPLICABLE_USAGE_RULE" -> "Для доступного периода журнала нет подходящего правила оценки.";
+            default -> reason.startsWith("AUDIT_QUALITY_")
+                    ? "Качество или полнота журнала обращений недостаточны для оценки."
+                    : "Причина оценки не указана в данных источника.";
+        };
     }
 
     public record FilesByStatusPage(String status, long totalMatching, long offset, int returned,
@@ -274,7 +336,26 @@ public class CollectionService {
                                     long obsolete, long insufficientData, int exactDuplicateGroups,
                                     long exactDuplicateFiles, int potentialMatchPairs, long filesWithPiiFindings,
                                     boolean documentAnalysisComplete, boolean relationshipAnalysisComplete,
-                                    List<String> limitations) {}
+                                    List<String> limitations, double activePercent, double coolingPercent,
+                                    double obsoletePercent, double insufficientDataPercent,
+                                    List<DataLimitReason> insufficientDataReasons) {
+        public CollectionSummary(long totalFiles, long totalSizeBytes, long filesWithUnknownSize,
+                                 long objectsUnavailableForAnalysis, long filesWithKnownUsage,
+                                 long filesWithUnknownUsage, long active, long cooling, long obsolete,
+                                 long insufficientData, int exactDuplicateGroups, long exactDuplicateFiles,
+                                 int potentialMatchPairs, long filesWithPiiFindings,
+                                 boolean documentAnalysisComplete, boolean relationshipAnalysisComplete,
+                                 List<String> limitations) {
+            this(totalFiles, totalSizeBytes, filesWithUnknownSize, objectsUnavailableForAnalysis,
+                    filesWithKnownUsage, filesWithUnknownUsage, active, cooling, obsolete, insufficientData,
+                    exactDuplicateGroups, exactDuplicateFiles, potentialMatchPairs, filesWithPiiFindings,
+                    documentAnalysisComplete, relationshipAnalysisComplete, limitations,
+                    percentage(active, totalFiles), percentage(cooling, totalFiles), percentage(obsolete, totalFiles),
+                    percentage(insufficientData, totalFiles), List.of());
+        }
+    }
+
+    public record DataLimitReason(String reason, long filesAffected) {}
 
     public record FileEvidence(FileEvidenceMetadata metadata, Assessment assessment,
                                List<DocumentIndex.ReferenceEdge> directLinks, int directLinkCount,
