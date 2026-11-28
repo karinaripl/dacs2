@@ -1,0 +1,11 @@
+databaseChangeLog:
+  - changeSet:
+      id: 014-scan-total
+      author: codex
+      changes:
+        - addColumn:
+            tableName: agent_response_batches
+            columns:
+              - column:
+                  name: total
+                  type: bigint

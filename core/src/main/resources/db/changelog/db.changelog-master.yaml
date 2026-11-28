@@ -25,3 +25,11 @@ databaseChangeLog:
       file: db/changelog/changes/011-retention-years.yaml
   - include:
       file: db/changelog/changes/012-recommendation-decisions.yaml
+  - include:
+      file: db/changelog/changes/013-chat-context.yaml
+  - include:
+      file: db/changelog/changes/014-scan-total.yaml
+  - include:
+      file: db/changelog/changes/015-recover-scan-count.yaml
+  - include:
+      file: db/changelog/changes/016-decision-jobs.yaml

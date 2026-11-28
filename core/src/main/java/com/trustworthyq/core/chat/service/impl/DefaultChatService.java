@@ -24,7 +24,7 @@ import reactor.core.publisher.Mono;
 @RequiredArgsConstructor
 public class DefaultChatService implements ChatService {
 
-    static final String DEFAULT_TITLE = "New chat";
+    static final String DEFAULT_TITLE = "Новый диалог";
 
     private final ChatRepository chatRepository;
     private final MessageRepository messageRepository;
@@ -43,6 +43,13 @@ public class DefaultChatService implements ChatService {
         return chatRepository.findByIdAndOwnerId(chatId, ownerId)
                 .map(ChatResponse::from)
                 .switchIfEmpty(Mono.error(new ChatNotFoundException(chatId)));
+    }
+
+    public Mono<ChatResponse> renameChat(UUID ownerId, UUID chatId, String title) {
+        return chatRepository.rename(chatId, ownerId, title.strip(), java.time.Instant.now())
+                .filter(count -> count == 1)
+                .switchIfEmpty(Mono.error(new ChatNotFoundException(chatId)))
+                .then(getChat(ownerId, chatId));
     }
 
     // Физическое удаление: сообщения под этим chatId подчищаются каскадом
@@ -76,7 +83,7 @@ public class DefaultChatService implements ChatService {
         String nextCursor = null;
         if (hasMore) {
             ChatEntity last = pageItems.get(pageItems.size() - 1);
-            nextCursor = CursorCodec.encode(last.getCreatedAt(), last.getId());
+            nextCursor = CursorCodec.encode(last.getUpdatedAt(), last.getId());
         }
 
         List<ChatResponse> responses = new ArrayList<>(pageItems.size());

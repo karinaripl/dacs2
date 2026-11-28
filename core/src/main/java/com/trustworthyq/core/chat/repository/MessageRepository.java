@@ -18,8 +18,8 @@ public interface MessageRepository extends ReactiveCrudRepository<MessageEntity,
             SELECT * FROM messages
             WHERE chat_id = :chatId
               AND deleted_at IS NULL
-              AND (created_at, id) > (:cursorCreatedAt, :cursorId)
-            ORDER BY created_at ASC, id ASC
+              AND (created_at, id) < (:cursorCreatedAt, :cursorId)
+            ORDER BY created_at DESC, id DESC
             LIMIT :limit
             """)
     Flux<MessageEntity> findPageAfterCursor(UUID chatId, Instant cursorCreatedAt, UUID cursorId, int limit);
@@ -28,7 +28,7 @@ public interface MessageRepository extends ReactiveCrudRepository<MessageEntity,
             SELECT * FROM messages
             WHERE chat_id = :chatId
               AND deleted_at IS NULL
-            ORDER BY created_at ASC, id ASC
+            ORDER BY created_at DESC, id DESC
             LIMIT :limit
             """)
     Flux<MessageEntity> findFirstPage(UUID chatId, int limit);

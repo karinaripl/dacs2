@@ -9,6 +9,8 @@ import java.util.function.Consumer;
 public interface SourceCollector {
     UUID sourceId();
 
+    default Long count(String config) throws IOException { return null; }
+
     default void collect(String config, Consumer<ObjectMetadata> output) throws IOException {
         collect(config, java.util.Map.of(), output);
     }

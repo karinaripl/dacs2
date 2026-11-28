@@ -26,6 +26,7 @@ target/
 /nbproject/private/
 /nbbuild/
 /dist/
+/testdata/
 /nbdist/
 /.nb-gradle/
 build/
@@ -41,3 +42,15 @@ build/
 .idea
 .claude
 infra/keycloak/certs
+
+# Local dependencies, caches and configuration
+node_modules/
+dist/
+__pycache__/
+*.py[cod]
+*.tsbuildinfo
+*.log
+.env
+.env.*
+!.env.example
+!**/.env.example

@@ -1,0 +1,17 @@
+databaseChangeLog:
+  - changeSet:
+      id: 016-decision-jobs
+      author: codex
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE recommendation_jobs (
+                id uuid PRIMARY KEY, owner_id uuid NOT NULL, run_id uuid NOT NULL,
+                payload jsonb NOT NULL, status text NOT NULL DEFAULT 'RUNNING',
+                total integer NOT NULL, processed integer NOT NULL DEFAULT 0,
+                saved integer NOT NULL DEFAULT 0, skipped integer NOT NULL DEFAULT 0,
+                failed_ids jsonb NOT NULL DEFAULT '[]', error text,
+                created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+              );
+              CREATE INDEX recommendation_jobs_pending ON recommendation_jobs(created_at) WHERE status = 'RUNNING';
+              CREATE INDEX recommendation_jobs_owner ON recommendation_jobs(owner_id, run_id, created_at DESC);

@@ -49,6 +49,28 @@ class FileStorageCollector implements SourceCollector {
 
     @Override
     public void collect(String configJson, Map<UUID, String> contentRules, Consumer<ObjectMetadata> output) throws IOException {
+        var scope = scope(configJson);
+        Path root = scope.root();
+        Path directory = scope.directory();
+        try {
+            walk(root, directory, (path, attributes) -> output.accept(readFile(root, path, attributes, contentRules)));
+        } catch (AccessDeniedException exception) {
+            throw new CollectionException("FILESYSTEM_ACCESS_DENIED", exception);
+        } catch (IOException exception) {
+            throw new CollectionException("FILESYSTEM_READ_FAILED", exception);
+        }
+    }
+
+    @Override
+    public Long count(String configJson) throws IOException {
+        var scope = scope(configJson);
+        long[] count = {0};
+        walk(scope.root(), scope.directory(), (path, attributes) -> count[0]++);
+        return count[0];
+    }
+
+    private record Scope(Path root, Path directory) {}
+    private Scope scope(String configJson) throws IOException {
         if (rootDirectory.isBlank()) {
             throw new CollectionException("FILESYSTEM_NOT_CONFIGURED", null);
         }
@@ -78,16 +100,13 @@ class FileStorageCollector implements SourceCollector {
                 || !directory.equals(directory.toRealPath())) {
             throw new CollectionException("FILESYSTEM_INVALID_DIRECTORY", null);
         }
-        try {
-            walk(root, directory, contentRules, output);
-        } catch (AccessDeniedException exception) {
-            throw new CollectionException("FILESYSTEM_ACCESS_DENIED", exception);
-        } catch (IOException exception) {
-            throw new CollectionException("FILESYSTEM_READ_FAILED", exception);
-        }
+        return new Scope(root, directory);
     }
 
-    private void walk(Path root, Path directory, Map<UUID, String> contentRules, Consumer<ObjectMetadata> output) throws IOException {
+    @FunctionalInterface
+    private interface FileAction { void accept(Path path, BasicFileAttributes attributes) throws IOException; }
+
+    private void walk(Path root, Path directory, FileAction action) throws IOException {
         Files.walkFileTree(directory, new SimpleFileVisitor<>() {
             @Override
             public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attributes) throws IOException {
@@ -110,8 +129,9 @@ class FileStorageCollector implements SourceCollector {
 
             @Override
             public FileVisitResult visitFile(Path path, BasicFileAttributes attributes) throws IOException {
-                if (attributes.isRegularFile() && path.equals(path.toRealPath())) {
-                    output.accept(readFile(root, path, attributes, contentRules));
+                if (attributes.isRegularFile() && !".DS_Store".equals(path.getFileName().toString())
+                        && path.equals(path.toRealPath())) {
+                    action.accept(path, attributes);
                 }
                 return FileVisitResult.CONTINUE;
             }
@@ -128,11 +148,15 @@ class FileStorageCollector implements SourceCollector {
                 ? new PiiDetector(piiProperties, extension, contentType) : null;
         try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             var hashes = ContentHashes.read(input, attributes.size(), detector, piiTime, scanner);
+            var documentEvidence = scanner.finish(null);
+            if (detector != null && scanner.usesExtractedText()) {
+                piiTime.record(() -> detector.scanExtractedText(scanner.extractedText(), scanner.extractedTextComplete()));
+            }
             var pii = detector == null ? null : piiTime.record(detector::finish);
             String relative = root.relativize(path).toString().replace(path.getFileSystem().getSeparator(), "/");
             return new ObjectMetadata("file:///" + relative, extension, attributes.size(),
                     attributes.creationTime().toInstant(), attributes.lastModifiedTime().toInstant(),
-                    attributes.lastAccessTime().toInstant(), null, null, hashes.sha256(), hashes.simhash(), null, pii, scanner.finish(null));
+                    attributes.lastAccessTime().toInstant(), null, null, hashes.sha256(), hashes.simhash(), null, pii, documentEvidence);
         }
     }
 

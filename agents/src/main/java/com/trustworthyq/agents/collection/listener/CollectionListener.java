@@ -75,6 +75,8 @@ class CollectionListener {
 
         String error = null;
         try {
+            output.total = collector.count(request.config());
+            if (output.total != null) { output.send(AgentResponse.Status.BATCH, null); output.batchIndex++; }
             collector.collect(request.config(), request.contentRules() == null ? Map.of() : request.contentRules(), output::add);
         } catch (PublishException exception) {
             throw exception;
@@ -90,12 +92,15 @@ class CollectionListener {
         private final AgentRequest request;
         private final List<ObjectMetadata> items = new ArrayList<>();
         private long batchIndex;
+        private Long total;
+        private long processed;
 
         BatchOutput(AgentRequest request) {
             this.request = request;
         }
 
         void add(ObjectMetadata item) {
+            processed++;
             items.add(item);
             if (items.size() == batchSize) {
                 flush();
@@ -103,6 +108,7 @@ class CollectionListener {
         }
 
         void finish(String error) {
+            if (error == null) total = processed;
             flush();
             send(error == null ? AgentResponse.Status.COMPLETED : AgentResponse.Status.FAILED, error);
         }
@@ -117,7 +123,7 @@ class CollectionListener {
 
         private void send(AgentResponse.Status status, String error) {
             var response = new AgentResponse(request.requestId(), request.id(), request.sourceId(),
-                    batchIndex, status, List.copyOf(items), error);
+                    batchIndex, status, List.copyOf(items), error, total);
             try {
                 kafka.send(responseTopic, request.requestId().toString(), json.writeValueAsString(response)).join();
             } catch (RuntimeException exception) {

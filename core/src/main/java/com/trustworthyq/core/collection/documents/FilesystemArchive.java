@@ -57,7 +57,10 @@ public class FilesystemArchive {
                  ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset
                 """).bind("owner", owner).bind("impl", impl).bind("limit", limit + 1).bind("offset", start)
                 .map(FilesystemArchive::read).all()).collectList()
-                .map(entries -> new Page(entries.stream().limit(limit).toList(), entries.size() > limit ? start + limit : null));
+                .zipWith(database.sql("SELECT count(*) AS total FROM filesystem_archive WHERE owner_id = :owner AND impl_id = :impl")
+                        .bind("owner", owner).bind("impl", impl).map((row, ignored) -> row.get("total", Long.class)).one())
+                .map(result -> new Page(result.getT1().stream().limit(limit).toList(),
+                        result.getT1().size() > limit ? start + limit : null, result.getT2()));
     }
 
     public Mono<Entry> create(UUID owner, UUID impl, String path) {
@@ -167,6 +170,8 @@ public class FilesystemArchive {
     }
 
     public record Entry(UUID id, String path, long sizeBytes, Instant createdAt) {}
-    public record Page(List<Entry> items, Long nextOffset) {}
+    public record Page(List<Entry> items, Long nextOffset, Long total) {
+        public Page(List<Entry> items, Long nextOffset) { this(items, nextOffset, null); }
+    }
     public record Download(Entry entry, FileSystemResource resource) {}
 }

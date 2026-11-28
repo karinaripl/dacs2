@@ -23,8 +23,13 @@ public class ChatEntity {
     private Instant createdAt;
     private Instant updatedAt;
 
+    private UUID requestId;
+
+    @org.springframework.data.annotation.ReadOnlyProperty
+    private UUID implementationId;
+
     public static ChatEntity create(UUID ownerId, String title) {
         Instant now = Instant.now();
-        return new ChatEntity(null, ownerId, title, now, now);
+        return new ChatEntity(null, ownerId, title, now, now, null, null);
     }
 }

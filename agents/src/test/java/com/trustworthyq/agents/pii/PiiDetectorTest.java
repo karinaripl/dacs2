@@ -36,8 +36,42 @@ class PiiDetectorTest {
     }
 
     @Test
+    void recognizesEmailBeforeSentencePunctuationWithoutAcceptingMalformedAddresses() {
+        assertThat(scan("Контакт: test@example.org. Следующее предложение.", "txt", 10_000).status())
+                .isEqualTo(DETECTED);
+        assertThat(scan("Контакт: test@example.org.", "txt", 10_000).categories()).containsExactly("EMAIL");
+        for (String invalid : Set.of("bad..name@example.org", ".test@example.org", "test@example..org", "test@example.org..", "test@example.org-")) {
+            assertThat(scan(invalid, "txt", 10_000).status()).as(invalid).isEqualTo(NOT_DETECTED);
+        }
+    }
+
+    @Test
     void requestsReviewForPassportWithoutContext() {
         assertThat(scan("order 12 34 567890", "json", 10_000).status()).isEqualTo(REVIEW_REQUIRED);
+    }
+
+    @Test
+    void scansSafelyExtractedOfficeAndPdfTextWithoutKeepingValues() {
+        var detector = new PiiDetector(new PiiProperties(true, 256, 10_000, RULES),
+                "pdf", "application/pdf");
+        byte[] pdfBytes = "%PDF bytes are inspected by the document extractor".getBytes(StandardCharsets.UTF_8);
+        detector.feed(pdfBytes, pdfBytes.length);
+        detector.scanExtractedText("Контакт: example@example.test", true);
+
+        var result = detector.finish();
+        assertThat(result.status()).isEqualTo(DETECTED);
+        assertThat(result.categories()).containsExactly("EMAIL");
+        assertThat(result.scanComplete()).isTrue();
+        assertThat(JsonMapper.builder().build().writeValueAsString(result)).doesNotContain("example@example.test");
+    }
+
+    @Test
+    void incompleteOrEmptyDocumentExtractionCannotBecomeANegativeResult() {
+        var detector = new PiiDetector(new PiiProperties(true, 256, 10_000, RULES),
+                "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        detector.scanExtractedText("", true);
+
+        assertThat(detector.finish().status()).isEqualTo(PARTIAL);
     }
 
     @Test

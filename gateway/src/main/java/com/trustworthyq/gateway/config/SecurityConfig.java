@@ -30,7 +30,7 @@ public class SecurityConfig {
                 .csrf(ServerHttpSecurity.CsrfSpec::disable)
                 .securityContextRepository(new WebSessionServerSecurityContextRepository())
                 .authorizeExchange(exchanges -> exchanges
-                        .pathMatchers("/actuator/health", "/self-echo", "/proxy/**").permitAll()
+                        .pathMatchers("/actuator/health").permitAll()
                         .pathMatchers("/", "/login", "/register", "/assets/**").permitAll()
                         .anyExchange().authenticated())
                 .exceptionHandling(exceptions -> exceptions.authenticationEntryPoint(entryPoint))

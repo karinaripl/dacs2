@@ -1,85 +1,86 @@
+import { t, locale } from './i18n'
 import { ApiError } from './api'
 import type { Page } from './ResultsPages'
 
 export const recommendationTypes = {
-  REMOVE_DUPLICATES: 'Точные дубликаты',
-  ARCHIVE: 'Архивирование',
-  DELETE: 'Кандидаты на устранение',
-  REVIEW_SIMILAR_FILES: 'Похожие документы',
-  REVIEW_REQUIRED: 'Требуется проверка',
+  get REMOVE_DUPLICATES() { return t("Точные дубликаты") },
+  get ARCHIVE() { return t("Архивирование") },
+  get DELETE() { return t("Кандидаты на устранение") },
+  get REVIEW_SIMILAR_FILES() { return t("Похожие документы") },
+  get REVIEW_REQUIRED() { return t("Требуется проверка") },
 }
 export const statusLabels = {
-  PENDING: 'Ожидают решения',
-  APPROVED: 'Принятые предложения',
-  REJECTED: 'Отклонённые',
-  POSTPONED: 'Отложенные',
+  get PENDING() { return t("Ожидают решения") },
+  get APPROVED() { return t("Принятые предложения") },
+  get REJECTED() { return t("Отклонённые") },
+  get POSTPONED() { return t("Отложенные") },
 }
 export const eligibilityLabels = {
-  AVAILABLE: 'Доступно по результатам анализа',
-  NEEDS_REVIEW: 'Требуется проверка',
-  BLOCKED: 'Заблокировано',
-  UNSUPPORTED: 'Не поддерживается источником',
+  get AVAILABLE() { return t("Доступно по результатам анализа") },
+  get NEEDS_REVIEW() { return t("Требуется проверка") },
+  get BLOCKED() { return t("Заблокировано") },
+  get UNSUPPORTED() { return t("Не поддерживается источником") },
 }
-export const confidenceLabels = { HIGH: 'высокая', MEDIUM: 'средняя', LOW: 'низкая' }
+export const confidenceLabels = { get HIGH() { return t("высокая") }, get MEDIUM() { return t("средняя") }, get LOW() { return t("низкая") } }
 export const retentionLabels = {
-  UNKNOWN: 'Применимая политика не определена',
-  NEEDS_SCAN: 'Требуется повторный сбор',
-  ACTIVE: 'Действует срок хранения',
-  EXPIRED: 'Срок хранения истёк',
+  get UNKNOWN() { return t("Применимая политика не определена") },
+  get NEEDS_SCAN() { return t("Требуется повторный сбор") },
+  get ACTIVE() { return t("Действует срок хранения") },
+  get EXPIRED() { return t("Срок хранения истёк") },
 }
 export const restrictionLabels: Record<string, string> = {
-  RETENTION_ACTIVE: 'Действует срок хранения',
-  DEPENDENCY: 'Удаление затрагивает связанные документы',
-  GRAPH_INCOMPLETE: 'Сведения о зависимостях неполные',
-  RECENT_AUDIT_READ: 'Журнал подтверждает недавнее чтение',
-  RECENT_FILESYSTEM_ACCESS_HINT: 'Время доступа по метаданным файловой системы. Источник обращения неизвестен',
-  RETENTION_UNKNOWN: 'Не определена применимая политика хранения',
-  RESCAN_REQUIRED: 'Нужен новый сбор для проверки шаблонов',
-  HISTORICAL_RUN: 'Выбран исторический сбор',
-  ARCHIVE_RECORD_REQUIRED: 'Нет записи архивной копии этого объекта',
-  SOURCE_VERSION_UNVERIFIED: 'Недостаточно сведений о версии исходного объекта',
-  VERSIONED_SOURCE: 'Хранилище может сохранять предыдущие версии объекта',
-  ARCHIVE_DESTINATION_REQUIRED: 'Не настроен отдельный архивный бакет',
-  SOURCE_SCOPE_CHANGED: 'Объект за пределами текущих настроек подключения',
-  RETENTION_DATE_UNVERIFIED: 'Дата окончания срока хранения не подтверждена',
-  ARCHIVE_COPY_LIMIT: 'Размер превышает предел операции копирования',
-  SOURCE_DELETE_UNSUPPORTED: 'Удаление через DACS для этого источника недоступно',
-  SOURCE_ARCHIVE_UNSUPPORTED: 'Создание архивной копии недоступно для источника',
+  get RETENTION_ACTIVE() { return t("Действует срок хранения") },
+  get DEPENDENCY() { return t("Удаление затрагивает связанные документы") },
+  get GRAPH_INCOMPLETE() { return t("Сведения о зависимостях неполные") },
+  get RECENT_AUDIT_READ() { return t("Журнал подтверждает недавнее чтение") },
+  get RECENT_FILESYSTEM_ACCESS_HINT() { return t("Время доступа по метаданным файловой системы. Источник обращения неизвестен") },
+  get RETENTION_UNKNOWN() { return t("Не определена применимая политика хранения") },
+  get RESCAN_REQUIRED() { return t("Нужен новый сбор для проверки шаблонов") },
+  get HISTORICAL_RUN() { return t("Выбран исторический сбор") },
+  get ARCHIVE_RECORD_REQUIRED() { return t("Нет записи архивной копии этого объекта") },
+  get SOURCE_VERSION_UNVERIFIED() { return t("Недостаточно сведений о версии исходного объекта") },
+  get VERSIONED_SOURCE() { return t("Хранилище может сохранять предыдущие версии объекта") },
+  get ARCHIVE_DESTINATION_REQUIRED() { return t("Не настроен отдельный архивный бакет") },
+  get SOURCE_SCOPE_CHANGED() { return t("Объект за пределами текущих настроек подключения") },
+  get RETENTION_DATE_UNVERIFIED() { return t("Дата окончания срока хранения не подтверждена") },
+  get ARCHIVE_COPY_LIMIT() { return t("Размер превышает предел операции копирования") },
+  get SOURCE_DELETE_UNSUPPORTED() { return t("Удаление через DACS для этого источника недоступно") },
+  get SOURCE_ARCHIVE_UNSUPPORTED() { return t("Создание архивной копии недоступно для источника") },
 }
 export const findingLabels = {
-  IDENTICAL_CONTENT: 'Идентичное содержимое',
-  AUDITED_INACTIVITY: 'Длительное отсутствие чтений по журналу',
-  EMPTY_TEMPORARY_FILE: 'Пустой временный файл',
-  SMALL_OLD_TEMPORARY_FILE: 'Небольшой временный файл с давней датой изменения',
-  SHARED_TEXT_FRAGMENTS: 'Общие фрагменты документов',
-  OLD_MODIFICATION: 'Давняя дата изменения',
-  OLD_WITH_ROT: 'Давнее изменение и дополнительные признаки устаревания',
-  TEMPORARY_WITHOUT_HISTORY: 'Признаки временного назначения',
-  RESCAN: 'Сроки хранения требуют уточнения',
-  AUDIT_COVERAGE: 'Неполная история обращений',
-  COOLING_USAGE: 'Снижение актуальности по истории чтений и метаданным',
+  get IDENTICAL_CONTENT() { return t("Идентичное содержимое") },
+  get AUDITED_INACTIVITY() { return t("Длительное отсутствие чтений по журналу") },
+  get EMPTY_TEMPORARY_FILE() { return t("Пустой временный файл") },
+  get SMALL_OLD_TEMPORARY_FILE() { return t("Небольшой временный файл с давней датой изменения") },
+  get SHARED_TEXT_FRAGMENTS() { return t("Общие фрагменты документов") },
+  get OLD_MODIFICATION() { return t("Давняя дата изменения") },
+  get OLD_WITH_ROT() { return t("Давнее изменение и дополнительные признаки устаревания") },
+  get TEMPORARY_WITHOUT_HISTORY() { return t("Признаки временного назначения") },
+  get RESCAN() { return t("Сроки хранения требуют уточнения") },
+  get AUDIT_COVERAGE() { return t("Неполная история обращений") },
+  get COOLING_USAGE() { return t("Снижение актуальности по истории чтений и метаданным") },
 }
-export const evidenceLabels = { CONFIRMED: 'Подтверждённая находка', PRELIMINARY: 'Предварительные признаки' }
+export const evidenceLabels = { get CONFIRMED() { return t("Подтверждённая находка") }, get PRELIMINARY() { return t("Предварительные признаки") } }
 export const checkLabels = {
-  VERIFY_RETENTION: 'Проверить сроки хранения',
-  VERIFY_DEPENDENCIES: 'Проверить зависимости',
-  VERIFY_USAGE: 'Уточнить, используются ли файлы',
-  RESCAN_DOCUMENTS: 'Выполнить новый сбор для проверки шаблонов',
+  get VERIFY_RETENTION() { return t("Проверить сроки хранения") },
+  get VERIFY_DEPENDENCIES() { return t("Проверить зависимости") },
+  get VERIFY_USAGE() { return t("Уточнить, используются ли файлы") },
+  get RESCAN_DOCUMENTS() { return t("Выполнить новый сбор для проверки шаблонов") },
 }
 export const usageLabels: Record<string, string> = {
-  RECENT_AUDIT_READ: 'Журнал подтверждает недавнее чтение',
-  AUDIT_INACTIVITY: 'Период без чтений подтверждён журналом',
-  NO_AUDIT: 'Журнал обращений отсутствует',
-  UNVERIFIED_AUDIT_COVERAGE: 'Покрытие журнала не подтверждено',
-  UNCLASSIFIED_AUDIT_WINDOW: 'Для наблюдаемого периода оценка использования не определена',
+  get RECENT_AUDIT_READ() { return t("Журнал подтверждает недавнее чтение") },
+  get AUDIT_INACTIVITY() { return t("Период без чтений подтверждён журналом") },
+  get NO_AUDIT() { return t("Журнал обращений отсутствует") },
+  get UNVERIFIED_AUDIT_COVERAGE() { return t("Покрытие журнала не подтверждено") },
+  get UNCLASSIFIED_AUDIT_WINDOW() { return t("Для наблюдаемого периода оценка использования не определена") },
 }
 export const signalLabels: Record<string, string> = {
-  NEWER_EXACT_DUPLICATE: 'Есть более свежий точный дубликат',
-  NAME_MARKER: 'Маркер в имени',
-  FOLDER_MARKER: 'Маркер папки',
-  INACTIVE_OWNER: 'Неактивный владелец',
-  OLD_MODIFICATION: 'Давнее изменение',
-  SMALL_FILE: 'Малый размер',
+  get NEWER_EXACT_DUPLICATE() { return t("Есть более свежий точный дубликат") },
+  get NAME_MARKER() { return t("Маркер в имени") },
+  get FOLDER_MARKER() { return t("Маркер папки") },
+  get INACTIVE_OWNER() { return t("Неактивный владелец") },
+  get OLD_MODIFICATION() { return t("Давнее изменение") },
+  get SMALL_FILE() { return t("Малый размер") },
 }
 
 export type RecommendationType = keyof typeof recommendationTypes | 'KEEP'
@@ -112,7 +113,10 @@ export type Recommendation = {
 }
 
 export type RecommendationPage = Page<Recommendation> & {
+  filePreviews?: Record<string, { path: string; sizeBytes: number | null; modifiedAt: string | null; role: string }[]>
   summary: {
+    total: number
+    byType: Record<string, number>
     potentialSavingsBytes: number | null
     executableSavingsBytes: number | null
     archiveBytes: number | null
@@ -167,26 +171,26 @@ export type RecommendationDetail = {
 
 export type DecisionInput = { status: SavedStatus; comment: string | null; postponedUntil: string | null }
 
-export const changedMessage = 'Рекомендация изменилась. Необходимо обновить данные и повторно проверить основания.'
+export const changedMessage = () => t("Рекомендация изменилась. Необходимо обновить данные и повторно проверить основания.")
 
-export function displayError(error: unknown, fallback = 'Сервис рекомендаций недоступен. Повторите запрос.') {
+export function displayError(error: unknown, fallback = t("Сервис рекомендаций недоступен. Повторите запрос.")) {
   if (error == null) return undefined
   if (error instanceof ApiError) {
-    if (error.kind === 'auth') return new ApiError('Для просмотра рекомендаций войдите в DACS.', 'auth')
-    if (error.kind === 'network') return new ApiError('Не удалось связаться с DACS. Проверьте соединение и повторите запрос.', 'network')
-    if (error.status === 403) return new Error('У вас нет доступа к выбранному сбору или действию.')
-    if (error.status === 404) return new Error('Запись больше недоступна. Обновите список или выберите другой сбор.')
-    if (error.status === 409) return new Error(changedMessage)
+    if (error.kind === 'auth') return new ApiError(t("Для просмотра рекомендаций войдите в DACS."), 'auth')
+    if (error.kind === 'network') return new ApiError(t("Не удалось связаться с DACS. Проверьте соединение и повторите запрос."), 'network')
+    if (error.status === 403) return new Error(t("У вас нет доступа к выбранному сбору или действию."))
+    if (error.status === 404) return new Error(t("Запись больше недоступна. Обновите список или выберите другой сбор."))
+    if (error.status === 409) return new Error(changedMessage())
   }
   return new Error(fallback)
 }
 
-export const formatNumber = (value: number) => new Intl.NumberFormat('ru', { maximumFractionDigits: 2 }).format(value)
-export const formatScore = (value: number | null) => value == null ? 'Не определён' : formatNumber(value)
+export const formatNumber = (value: number) => new Intl.NumberFormat(locale(), { maximumFractionDigits: 2 }).format(value)
+export const formatScore = (value: number | null) => value == null ? t("Не определён") : formatNumber(value)
 
 export function formatBytes(bytes: number | null) {
-  if (bytes == null) return 'Не указан'
-  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ', 'ПБ']
+  if (bytes == null) return t("Не указан")
+  const units = [t("Б"), t("КБ"), t("МБ"), t("ГБ"), t("ТБ"), t("ПБ")]
   const unit = bytes < 1000 ? 0 : Math.min(Math.floor(Math.log10(bytes) / 3), units.length - 1)
   return formatNumber(bytes / 1000 ** unit) + ' ' + units[unit]
 }

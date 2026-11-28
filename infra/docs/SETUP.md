@@ -1,117 +1,73 @@
-# Настройка dev-окружения: Keycloak + Gateway + Core
+# Локальный запуск DACS на macOS
 
-Инструкция по локальному развёртыванию связки Keycloak (IDP), Gateway (Spring Cloud Gateway, OAuth2 Client) и Core (Spring Boot, OAuth2 Resource Server) через Docker Compose.
+Dev Compose запускает Keycloak, Gateway, Core API, PostgreSQL, Kafka, агента сбора, frontend, Ollama и MinIO. В локальном режиме Keycloak доступен по HTTP. Не используйте этот профиль для публикации в интернет.
 
-## Архитектура
+## Требования
 
-```mermaid
-flowchart TD
-    Browser["Браузер"]
+- Docker Desktop для Mac запущен.
+- В Docker Desktop разрешён доступ к каталогу проекта (Settings → Resources → File Sharing, если он запрашивается).
+- Доступны порты `5432`, `8080`, `8082`, `8083`, `8765`, `9092`, `9100`, `9101`, `11434` и `8180`.
 
-    subgraph DockerNetwork["Docker network: keycloak-net"]
-        Gateway["Gateway\n:8765\n(OAuth2 Client)"]
-        Core["Core\n:8082\n(Resource Server)"]
-        Keycloak["Keycloak\n:8443\n(Identity Provider)"]
-        KeycloakDB[("keycloak-db\nPostgreSQL")]
-        CoreDB[("core-db\nPostgreSQL")]
-    end
+## Hostname Keycloak
 
-    Browser -- "http://localhost:8765\n(приложение)" --> Gateway
-    Browser -- "https://keycloak:8443\n(логин)" --> Keycloak
+Issuer Keycloak должен быть доступен и из браузера, и из контейнеров под именем `keycloak`. Добавьте запись в `/etc/hosts`:
 
-    Gateway -- "TokenRelay\nBearer <JWT>" --> Core
-    Gateway -- "oauth2Login /\ntoken exchange" --> Keycloak
-    Core -- "проверка JWT\n(issuer-uri)" --> Keycloak
-
-    Keycloak --> KeycloakDB
-    Core --> CoreDB
+```text
+127.0.0.1 keycloak
 ```
 
-- **Gateway** — единая точка входа для браузера. Аутентифицирует пользователя через Keycloak (`oauth2Login`), пробрасывает access token в `core` через `TokenRelay`.
-- **Core** — Resource Server, проверяет JWT от Keycloak.
-- **Keycloak** — issuer токенов, отдельный realm `DACS` с клиентом `gateway`.
+Добавить запись можно одной командой:
 
----
-
-## 1. Предварительные требования
-
-- Docker Desktop (с включённым WSL2-бэкендом, если Windows)
-- [mkcert](https://github.com/FiloSottile/mkcert) — для локальных доверенных TLS-сертификатов
-  ```powershell
-  choco install mkcert
-  ```
-- Java 25 и Maven — если планируете собирать/запускать `gateway`/`core` вне Docker
-
----
-
-## 2. Настройка hosts-файла (Windows)
-
-Добавьте в `C:\Windows\System32\drivers\etc\hosts` (редактировать от имени администратора):
-
-```
-127.0.0.1   keycloak
+```bash
+sudo sh -c 'grep -qE "^[[:space:]]*127\\.0\\.0\\.1[[:space:]]+keycloak([[:space:]]|$)" /etc/hosts || printf "\\n127.0.0.1 keycloak\\n" >> /etc/hosts'
 ```
 
-Это нужно, чтобы браузер на хосте резолвил `keycloak` в тот же контейнер, что и внутренние сервисы внутри Docker-сети — единый hostname для front-channel и back-channel.
+Проверьте её командой `ping -c 1 keycloak`.
 
----
+## Запуск
 
-## 3. Генерация TLS-сертификата
+Из корня репозитория:
 
-```powershell
-mkcert -install
-mkdir infra\keycloak\certs
-cd infra\keycloak\certs
-mkcert -cert-file cert.pem -key-file key.pem keycloak 127.0.0.1 ::1
+```bash
+docker compose -f infra/docker-compose.dev.yml up -d --build
 ```
 
-Полученный `cert.pem` / `key.pem` **не коммитятся**.
+Compose монтирует каталог `testdata/` в Core и Agents только для чтения. В интерфейсе создавайте отдельные подключения с каталогами `DACS_Demo_10000/data` и `DACS_TestKit_v2/data`. Переключайте подключения в интерфейсе. Точка сканирует весь корень вместе со всеми наборами и служебными манифестами.
 
-### Доверие сертификату внутри Java-контейнеров
+Демонстрационный набор можно создать командой `python3 tools/generate_demo_dataset.py`. Правила хранения лежат рядом с набором в `retention-templates.json`.
 
-JVM внутри Docker-образов gateway/core не знает про CA от mkcert. Экспортируйте корневой сертификат:
+Для собственного каталога по-прежнему можно задать `DACS_FILESYSTEM_DIRECTORY` при запуске Compose. Пути подключений указываются относительно этого каталога.
 
-```powershell
-mkcert -CAROOT
+Первый запуск скачает образы, соберёт Java и frontend сервисы и загрузит модель Ollama; он может занять продолжительное время. Следить за запуском:
+
+```bash
+docker compose -f infra/docker-compose.dev.yml ps
+docker compose -f infra/docker-compose.dev.yml logs -f core agents gateway keycloak ollama-init
 ```
 
-Скопируйте `rootCA.pem` из этой папки в `gateway/rootCA.pem` и `core/rootCA.pem` (тоже не коммитить — свой CA у каждого разработчика).
+Откройте `http://localhost:8765/` и войдите тестовой учётной записью из dev realm: `testuser` / `testpass123`. Администратор Keycloak: `http://localhost:8080` (`admin` / `admin`). Не используйте эти пароли вне локальной разработки.
 
----
+## Подключение файлового тестового набора
 
-## 4. Realm-конфигурация Keycloak
+В интерфейсе откройте **Источники данных**, создайте источник **File Storage / Файловая система** с конфигурацией:
 
-Файл `infra/keycloak/import/realm-dev.json` — импортируется автоматически при старте (`--import-realm`), **только если realm ещё не существует** в БД. Чтобы переимпортировать после правок — снести volume: `docker compose down -v`.
-
----
-
-## 5. Запуск
-
-```powershell
-cd infra
-docker compose -f docker-compose.dev.yml up -d --build
+```json
+{"directory":"DACS_Demo_10000/data"}
 ```
 
----
+Запустите сбор. Агент рекурсивно обработает содержимое смонтированного `data/`; `.DS_Store` пропускаются. Для локальных filesystem данных DACS показывает предварительные рекомендации. Физическое удаление файлов через этот источник не поддерживается.
 
-## Известные особенности / гочи
+В dev-профиле проверка персональных данных включена по умолчанию. Для текстовых файлов и извлекаемого текста PDF/Office агент проверяет настраиваемые категории локально; в результатах сохраняются статус и категории совпадений, сами найденные значения не сохраняются. Отсутствие извлекаемого текста или неполный разбор отмечаются как неполная проверка, а не как подтверждённое отсутствие данных. Выключить проверку можно через `AGENTS_PII_ENABLED=false` при запуске Compose.
 
-- **`--import-realm` импортирует realm только один раз.** Правки в `realm-dev.json` не подхватятся при повторном `up`, если realm уже есть в БД — нужно `docker compose down -v`, чтобы снести volume с БД Keycloak.
-- **Postgres 18 меняет точку монтирования volume** — `/var/lib/postgresql`, а не `/var/lib/postgresql/data`, как в более старых версиях образа.
-- **`uri` в маршруте Gateway** учитывает только `scheme://host:port` — путь, если он там написан, игнорируется; реальный путь берётся из входящего запроса и модифицируется фильтрами (`StripPrefix`, `RewritePath` и т.п.).
-- **`@RestController`-эндпоинты перехватывают запросы раньше маршрутизации Gateway** — если путь совпадает и с локальным контроллером, и с маршрутом Gateway, выигрывает контроллер.
-- **`GlobalFilter` не применяется к запросам, обработанным напрямую контроллером** — только к тем, что реально прошли через `Route`. Если нужен фильтр для всех запросов без исключения — использовать `WebFilter`, а не `GlobalFilter`.
-- **`spring-boot-starter-web` и `spring-boot-starter-webflux`/Gateway несовместимы в одном модуле** — Spring Boot может собрать сервлетный контекст вместо реактивного, из-за чего вся маршрутизация Gateway перестаёт работать (симптом: `Tomcat` в логе вместо `Netty`, классическая Whitelabel Error Page вместо JSON-ошибок).
-- **JVM внутри контейнера не доверяет самоподписанным сертификатам от mkcert по умолчанию** — нужно вручную импортировать `rootCA.pem` в `cacerts` образа (см. раздел 3).
-## Ollama в dev-compose
+## Проверка и остановка
 
-Compose запускает Ollama и отдельную задачу `ollama-init`, которая загружает `qwen3:8b` в постоянный том. Первичная загрузка модели занимает несколько гигабайт. Проверка готовности Ollama и статус загрузки модели доступны раздельно:
-
-```powershell
-docker compose -f infra/docker-compose.dev.yml logs -f ollama-init
-docker compose -f infra/docker-compose.dev.yml exec ollama ollama list
+```bash
+docker compose -f infra/docker-compose.dev.yml ps
+docker compose -f infra/docker-compose.dev.yml down
 ```
 
-`core` отправляет запросы через Spring AI на `http://ollama:11434`. Для прямого локального запуска `core` по умолчанию используется `http://localhost:11434`. Адрес и модель задаются переменными `OLLAMA_BASE_URL` и `OLLAMA_MODEL`.
+`down` останавливает контейнеры и сохраняет данные в Docker volumes. Для полного сброса локальных баз и файловых данных существует `docker compose down -v`; эта команда необратимо удалит volumes.
 
-После загрузки модели отправьте `POST /api/chats/{chatId}/messages` с `{"content":"..."}`. Агент получает последние 30 активных сообщений чата и новый запрос. POST возвращает созданное сообщение `USER`. Сохранённый ответ `AGENT` доступен через `GET /api/chats/{chatId}/messages`. Если модель недоступна, запрос вернёт `502`. Если за время генерации изменилась история, запрос вернёт `409`. В обоих случаях новый обмен сообщениями не сохраняется.
+## Примечание об S3 TestKit
+
+Файловый набор не требует предварительного импорта. Чтобы проверять S3-сценарии, запустите отдельный MinIO из `DACS_TestKit_v2/docker-compose.yml` и загрузите фикстуры скриптом `seed.py`. Для настройки S3-подключения используйте созданный `output/agent-source-config.full.example.json`, но замените endpoint на доступный из контейнера адрес. Это отдельный тестовый сценарий; не используйте production бакеты.

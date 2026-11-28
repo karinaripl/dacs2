@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
+import java.time.Duration;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -52,6 +53,29 @@ class AgingCalculatorTest {
         assertThat(result.u()).isEqualTo(0.1);
         assertThat(result.status()).isEqualTo("ACTIVE");
         assertThat(result.responseState()).isEqualTo(AgingCalculator.ResponseState.KEEP);
+    }
+
+    @Test
+    void respectsRecentAndInactivityBoundaries() {
+        var recentBoundary = AS_OF.minus(Duration.ofDays(30));
+        var recent = assess("""
+                {"accessStatistics":{"lastReadTime":"%s","coverageStart":"2026-01-01T00:00:00Z",
+                                     "coverageEnd":"%s"}}
+                """.formatted(recentBoundary, AS_OF.minus(Duration.ofDays(1))));
+        assertThat(recent.u()).isEqualTo(0.1);
+
+        assertThat(assessInactivity(90).u()).isEqualTo(0.7);
+        assertThat(assessInactivity(180).u()).isEqualTo(1.0);
+        assertThat(assessInactivity(31).u()).isNull();
+    }
+
+    private AgingCalculator.Assessment assessInactivity(long days) {
+        Instant end = AS_OF.minus(Duration.ofDays(1));
+        Instant lastRead = end.minus(Duration.ofDays(days));
+        return assess("""
+                {"accessStatistics":{"lastReadTime":"%s","coverageStart":"2026-01-01T00:00:00Z",
+                                     "coverageEnd":"%s"}}
+                """.formatted(lastRead, end));
     }
 
     private AgingCalculator.Assessment assess(String object) {

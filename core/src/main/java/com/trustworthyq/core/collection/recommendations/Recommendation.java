@@ -81,5 +81,11 @@ public record Recommendation(UUID id, Type type, String title, String explanatio
     public record VolumeUncertainty(long potentialSavings, long executableSavings, long archive) {}
 
     public record Page(UUID requestId, Summary summary, List<Recommendation> items, Long nextOffset,
-                       Map<Status, Long> byStatus, boolean decisionsWritable) {}
+                       Map<Status, Long> byStatus, boolean decisionsWritable, Map<UUID, List<FilePreview>> filePreviews) {
+        public Page(UUID requestId, Summary summary, List<Recommendation> items, Long nextOffset,
+                    Map<Status, Long> byStatus, boolean decisionsWritable) {
+            this(requestId, summary, items, nextOffset, byStatus, decisionsWritable, Map.of());
+        }
+    }
+    public record FilePreview(String path, Long sizeBytes, Instant modifiedAt, Role role) {}
 }

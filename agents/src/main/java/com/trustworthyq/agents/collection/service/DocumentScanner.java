@@ -36,6 +36,7 @@ public final class DocumentScanner {
     private final Map<UUID, String> terms;
     private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     private boolean truncated;
+    private DocumentText parsedDocument;
 
     public DocumentScanner(String extension, String contentType, Map<UUID, String> terms) {
         String type = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
@@ -60,13 +61,14 @@ public final class DocumentScanner {
     }
 
     public DocumentEvidence finish(String eTag) {
-        if (format == Format.UNSUPPORTED) return new DocumentEvidence(Set.of(), terms.keySet(), Set.of(), true, false, eTag, Set.of());
+        if (format == Format.UNSUPPORTED) return new DocumentEvidence(Set.of(), Set.of(), Set.of(), false, false, eTag, Set.of());
         var document = switch (format) {
             case PDF -> truncated ? new DocumentText("", Set.of(), false) : DocumentText.pdf(bytes.toByteArray());
             case OFFICE -> truncated ? new DocumentText("", Set.of(), false) : DocumentText.office(bytes.toByteArray());
             case TEXT -> plainText();
             case UNSUPPORTED -> throw new IllegalStateException("Unsupported document format");
         };
+        parsedDocument = document;
         String content = document.content();
         String folded = content.toLowerCase(Locale.ROOT);
         Set<UUID> matches = new LinkedHashSet<>();
@@ -87,6 +89,18 @@ public final class DocumentScanner {
         }
         return new DocumentEvidence(references, terms.keySet(), matches, !truncated && document.complete(), true, eTag,
                 fingerprints(folded));
+    }
+
+    public boolean usesExtractedText() {
+        return format == Format.PDF || format == Format.OFFICE;
+    }
+
+    public String extractedText() {
+        return parsedDocument == null ? "" : parsedDocument.content();
+    }
+
+    public boolean extractedTextComplete() {
+        return parsedDocument != null && parsedDocument.complete();
     }
 
     private static Set<String> fingerprints(String folded) {

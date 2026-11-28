@@ -28,7 +28,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Import(TestcontainersConfiguration.class)
-@SpringBootTest(properties = "spring.kafka.listener.auto-startup=false")
+@SpringBootTest(properties = {
+        "spring.kafka.listener.auto-startup=false",
+        "KEYCLOAK_SCHEME=http",
+        "KEYCLOAK_PORT=8080"
+})
 class CoreApplicationTests {
     private static final Duration WAIT = Duration.ofSeconds(10);
 

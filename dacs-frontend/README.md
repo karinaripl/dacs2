@@ -15,7 +15,7 @@ Open `http://localhost:8765/`. Gateway serves the UI and routes `/api/**` to Cor
 ## Collect from the filesystem
 
 Docker Compose mounts the host path in `DACS_FILESYSTEM_DIRECTORY` read-only into
-the agent. The current development Compose file defaults to `G:/`. If the agent
+the agent. The development Compose file defaults to the repository’s ignored `testdata/` directory. If the agent
 runs outside Docker, set `AGENTS_FILESYSTEM_ROOT` to the
 directory it should scan. Use a dedicated directory containing files that users
 of this deployment are allowed to scan.
@@ -63,11 +63,11 @@ The browser sends requests to the Vite origin. The API client includes credentia
 
 `config` is sent as a JSON string, matching the current DTO. The create/edit forms validate JSON syntax locally. Connector-specific fields are not guessed.
 
-The launch endpoint returns a `requestId` and opens the status view for that run. The run picker uses `GET /api/collect/{implId}/runs?offset=0&limit=25`, scoped to the selected connection and user. The UI polls run status while it is queued or running.
+The launch endpoint returns a `requestId`. The UI displays scan progress and opens recommendations for that run. The run picker uses `GET /api/collect/{implId}/runs?offset=0&limit=25`, scoped to the selected connection and user. The UI polls run status while it is queued or running.
 
 ### Document templates, dependencies and archive
 
-- **Шаблоны документов** in the sidebar lists templates and provides create, edit, and delete actions. **Персональные данные** links to that screen and shows matches. All supplied conditions in a template are matched using case-insensitive substrings. Retention starts at the file's last modification and can be set in days or calendar years in UTC. Run collection again after creating or changing a content condition.
+- **Шаблоны документов** in the sidebar lists templates and provides create, edit, and delete actions. **Сроки хранения** shows matching rules and restrictions for all documents; **Персональные данные** shows personal-data findings and links to that section. All supplied conditions in a template are matched using case-insensitive substrings. Retention starts at the file's last modification and can be set in days or calendar years in UTC. Run collection again after creating or changing a content condition.
 - The agent detects links in text files, PDFs with extractable text or link annotations, and Office Open XML files. The graph resolves references within the selected collection. Limits are 1 MiB for plain text, 8 MiB for PDF or Office input, and 300 PDF pages. If evidence for a supported file is incomplete, S3 deletion is blocked for that collection.
 - **Косвенные связи** lists exact copies, documents with shared project, order or contract identifiers, and documents with shared text fragments. Similarity uses fingerprints from the selected collection and provides suggestions for review. The cascade follows direct references. Run a new collection to add fingerprints to older data.
 - S3 archive actions enforce retention against the latest completed collection. A document that links to a protected document is also protected against deletion. Cascade deletes incoming dependents along with the selected document. Each affected file must have an archive entry and appear in the confirmation.
@@ -108,6 +108,6 @@ To enable registration in an existing local Keycloak realm, run from the DACS re
 bash infra/keycloak/enable-registration.sh
 ```
 
-The archive also includes `README-KEYCLOAK-REGISTRATION.md` with the full local setup instructions. The Keycloak realm import file sets `registrationAllowed: true` for future fresh imports.
+The repository also includes [`infra/docs/KEYCLOAK-REGISTRATION.md`](../infra/docs/KEYCLOAK-REGISTRATION.md) with the full local setup instructions. The Keycloak realm import file sets `registrationAllowed: true` for future fresh imports.
 
 `VITE_GATEWAY_ORIGIN` defaults to `http://localhost:8765` in Vite development. The Compose build uses a same-origin login URL.

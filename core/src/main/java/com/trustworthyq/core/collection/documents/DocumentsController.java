@@ -26,10 +26,42 @@ public class DocumentsController {
     private final DocumentTemplates templates;
     private final DocumentIndex documents;
     private final FilesystemArchive filesystemArchive;
+    private final org.springframework.r2dbc.core.DatabaseClient database;
+    private final tools.jackson.databind.json.JsonMapper json;
+    private final com.trustworthyq.core.collection.recommendations.RecommendationDecisionService recommendationDecisions;
+
+    @GetMapping("/{impl}/info")
+    public Mono<java.util.Map<String,Object>> info(@AuthenticationPrincipal Jwt jwt,@PathVariable UUID impl,@RequestParam String path,@RequestParam(required=false) UUID run) {
+        return documents.load(owner(jwt),impl,run,true).flatMap(index -> {
+            var page = index.page(path,"document",0,1);
+            if (page.items().isEmpty()) return Mono.error(new ResponseStatusException(HttpStatus.NOT_FOUND,"Документ не найден в доступном сборе."));
+            return database.sql("SELECT o.metadata::text AS metadata,r.created_at FROM visible_collection_objects o JOIN collection_runs r ON r.id=o.request_id WHERE o.owner_id=:owner AND o.request_id=:run AND o.metadata->>'path'=:path LIMIT 1")
+                .bind("owner",owner(jwt)).bind("run",index.runId()).bind("path",path).map((row,ignored)->java.util.Map.<String,Object>of("runId",index.runId(),"scannedAt",row.get("created_at",java.time.OffsetDateTime.class),"metadata",json.readTree(row.get("metadata",String.class)),"document",page.items().getFirst(),"graphComplete",page.complete())).one()
+                .zipWith(recommendationDecisions.forDocument(owner(jwt),index.runId(),path)).map(result -> { var response = new java.util.HashMap<String,Object>(result.getT1()); response.put("recommendations",result.getT2()); return java.util.Map.copyOf(response); });
+        });
+    }
+
 
     @ExceptionHandler(ResponseStatusException.class)
     public ResponseEntity<ProblemDetail> error(ResponseStatusException error) {
         return ResponseEntity.of(error.getBody()).build();
+    }
+
+    @org.springframework.beans.factory.annotation.Value("${app.filesystem.source-root:}")
+    private String filesystemRoot;
+
+    @GetMapping("/directories")
+    public Mono<java.util.List<String>> directories(@AuthenticationPrincipal Jwt jwt) {
+        return Mono.fromCallable(() -> {
+            if (filesystemRoot.isBlank()) return java.util.List.<String>of();
+            var root = java.nio.file.Path.of(filesystemRoot).toRealPath();
+            try (var paths = java.nio.file.Files.walk(root, 2)) {
+                return paths.filter(path -> !path.equals(root))
+                        .filter(path -> java.nio.file.Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                        .map(path -> root.relativize(path).toString().replace('\\', '/'))
+                        .sorted().limit(200).toList();
+            }
+        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
     }
 
     @GetMapping("/templates")
@@ -60,7 +92,7 @@ public class DocumentsController {
                                               @RequestParam(defaultValue = "all") String mode,
                                               @RequestParam(defaultValue = "0") long offset,
                                               @RequestParam(defaultValue = "25") int limit) {
-        boolean graph = "graph".equals(mode) || "linked".equals(mode);
+        boolean graph = "graph".equals(mode) || "linked".equals(mode) || "document".equals(mode);
         return documents.load(owner(jwt), impl, run, graph).map(index -> index.page(search, mode, offset, limit));
     }
 

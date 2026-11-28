@@ -11,6 +11,7 @@ import java.util.UUID;
 public interface MessageService {
     Mono<MessageResponse> sendMessage(UUID ownerId, UUID chatId, String content, UUID requestId);
     Flux<ChatStreamEvent> streamMessage(UUID ownerId, UUID chatId, String content, UUID requestId);
+    Flux<ChatStreamEvent> streamEditedMessage(UUID ownerId, UUID chatId, UUID messageId, String content);
     Flux<ChatStreamEvent> streamNewChat(UUID ownerId, String content, UUID requestId);
     Mono<MessageResponse> editMessage(UUID ownerId, UUID chatId, UUID messageId, String newContent);
     Mono<Void> deleteMessage(UUID ownerId, UUID chatId, UUID messageId);

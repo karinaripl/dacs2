@@ -30,6 +30,12 @@ public class MessageController {
         return messageService.streamMessage(UUID.fromString(jwt.getSubject()), chatId, request.content(), request.requestId());
     }
 
+    @PostMapping(value = "/{messageId}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public Flux<ChatStreamEvent> streamEditedMessage(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID chatId,
+            @PathVariable UUID messageId, @Valid @RequestBody UpdateMessageRequest request) {
+        return messageService.streamEditedMessage(UUID.fromString(jwt.getSubject()), chatId, messageId, request.content());
+    }
+
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     public Mono<MessageResponse> sendMessage(@AuthenticationPrincipal Jwt jwt,

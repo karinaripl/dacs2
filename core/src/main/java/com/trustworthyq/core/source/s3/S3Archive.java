@@ -97,8 +97,11 @@ public class S3Archive {
                         .bind("limit", limit + 1).bind("offset", start)
                         .map((row, ignored) -> read(row)).all())
                 .collectList()
-                .map(items -> new Page(items.stream().limit(limit).toList(),
-                        items.size() > limit ? start + limit : null));
+                .zipWith(database.sql("SELECT count(*) AS total FROM s3_archive WHERE owner_id = :owner AND impl_id = :impl AND state = :state")
+                        .bind("owner", owner).bind("impl", impl).bind("state", state.name())
+                        .map((row, ignored) -> row.get("total", Long.class)).one())
+                .map(result -> new Page(result.getT1().stream().limit(limit).toList(),
+                        result.getT1().size() > limit ? start + limit : null, result.getT2()));
     }
 
     public Mono<ArchivedObject> restore(UUID owner, UUID impl, UUID id) {
@@ -237,6 +240,7 @@ public class S3Archive {
         return new ResponseStatusException(HttpStatus.CONFLICT, message);
     }
 
-    public record Page(List<ArchivedObject> items, Long nextOffset) {
+    public record Page(List<ArchivedObject> items, Long nextOffset, Long total) {
+        public Page(List<ArchivedObject> items, Long nextOffset) { this(items, nextOffset, null); }
     }
 }

@@ -34,11 +34,11 @@ public class AgentResponseRepository {
     public Mono<Void> save(String payload) {
         return database.sql("""
                 INSERT INTO agent_response_batches
-                    (request_id, implementation_id, source_id, batch_index, status, items, error)
-                SELECT "requestId", id, "sourceId", "batchIndex", status, items, error
+                    (request_id, implementation_id, source_id, batch_index, status, items, error, total)
+                SELECT "requestId", id, "sourceId", "batchIndex", status, items, error, total
                 FROM jsonb_to_record(CAST(:payload AS jsonb)) AS response(
                     "requestId" uuid, id uuid, "sourceId" uuid, "batchIndex" bigint,
-                    status text, items jsonb, error text
+                    status text, items jsonb, error text, total bigint
                 )
                 ON CONFLICT (request_id, batch_index) DO NOTHING
                 """)
@@ -71,16 +71,22 @@ public class AgentResponseRepository {
                         WHEN count(b.batch_index) > 0 THEN 'RUNNING'
                         ELSE 'QUEUED' END AS status,
                        coalesce(sum(jsonb_array_length(b.items)), 0) AS processed,
-                       max(b.error) AS error
+                       max(b.error) AS error, coalesce(max(b.total) FILTER (WHERE b.status = 'COMPLETED'), max(b.total)) AS total, max(b.received_at) AS finished_at
                 FROM collection_runs r LEFT JOIN agent_response_batches b
                   ON b.request_id = r.id AND b.implementation_id = r.implementation_id
                 WHERE r.id = :id AND r.owner_id = :owner
+                  AND EXISTS (SELECT 1 FROM impl i WHERE i.id = r.implementation_id AND i.owner_id = r.owner_id)
                 GROUP BY r.id
                 """)
                 .bind("id", requestId).bind("owner", ownerId)
                 .map((row, metadata) -> new RunStatus(requestId, row.get("status", String.class),
-                        row.get("processed", Long.class), row.get("error", String.class)))
+                        row.get("processed", Long.class), row.get("error", String.class), row.get("total", Long.class), terminalTime(row.get("status", String.class), row.get("finished_at", java.time.OffsetDateTime.class))))
                 .one();
+    }
+
+    public Mono<Long> historyCount(UUID owner, UUID impl) {
+        return database.sql("SELECT count(*) AS total FROM collection_runs WHERE owner_id = :owner AND implementation_id = :impl")
+                .bind("owner", owner).bind("impl", impl).map((row, ignored) -> row.get("total", Long.class)).one();
     }
 
     public Flux<RunHistoryItem> history(UUID ownerId, UUID implId, long offset, int limit) {
@@ -97,7 +103,7 @@ public class AgentResponseRepository {
                             WHEN count(b.batch_index) > 0 THEN 'RUNNING'
                             ELSE 'QUEUED' END AS status,
                        coalesce(sum(jsonb_array_length(b.items)), 0) AS processed,
-                       max(b.error) AS error
+                       max(b.error) AS error, max(b.received_at) AS finished_at
                 FROM page p LEFT JOIN agent_response_batches b
                   ON b.request_id = p.id AND b.implementation_id = :impl
                 GROUP BY p.id, p.created_at, p.dispatch_failed
@@ -107,7 +113,7 @@ public class AgentResponseRepository {
                 .map((row, ignored) -> new RunHistoryItem(row.get("id", UUID.class),
                         row.get("created_at", java.time.OffsetDateTime.class).toInstant(),
                         row.get("status", String.class), row.get("processed", Long.class),
-                        row.get("error", String.class)))
+                        row.get("error", String.class), terminalTime(row.get("status", String.class), row.get("finished_at", java.time.OffsetDateTime.class))))
                 .all();
     }
 
@@ -210,10 +216,17 @@ public class AgentResponseRepository {
                                 String preferredPath) {
     }
 
-    public record RunStatus(UUID requestId, String status, long processed, String error) {
+    public record RunStatus(UUID requestId, String status, long processed, String error, Long total, java.time.Instant finishedAt) {
+        public RunStatus(UUID requestId, String status, long processed, String error) {
+            this(requestId, status, processed, error, null, null);
+        }
     }
 
     public record RunHistoryItem(UUID requestId, java.time.Instant createdAt, String status,
-                                 long processed, String error) {
+                                 long processed, String error, java.time.Instant finishedAt) {
+    }
+
+    private static java.time.Instant terminalTime(String status, java.time.OffsetDateTime received) {
+        return received != null && ("COMPLETED".equals(status) || "FAILED".equals(status)) ? received.toInstant() : null;
     }
 }

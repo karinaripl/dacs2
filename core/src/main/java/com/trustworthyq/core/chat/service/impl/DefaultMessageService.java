@@ -40,30 +40,76 @@ public class DefaultMessageService implements MessageService {
     private final PaginationProperties paginationProperties;
     private final OllamaChatServiceImpl ollama;
     private final TransactionalOperator transaction;
+    private final com.trustworthyq.core.collection.service.CollectionService collections;
 
     public Mono<MessageResponse> sendMessage(UUID ownerId, UUID chatId, String content, UUID requestId) {
-        return chatRepository.findByIdAndOwnerId(chatId, ownerId)
-                .switchIfEmpty(Mono.error(new ChatNotFoundException(chatId)))
-                .then(recentHistory(chatId))
-                .flatMap(history -> ollama.chat(history, content, ownerId, requestId)
-                        .flatMap(reply -> saveTurn(ownerId, chatId, history, content, reply)));
+        return context(ownerId, chatId, requestId).flatMap(chat ->
+                recentHistory(chatId).flatMap(history -> ollama.chat(history, content, ownerId, chat.getRequestId())
+                        .flatMap(reply -> saveTurn(ownerId, chatId, history, content, reply, chat.getRequestId()))));
     }
 
     @Override
     public Flux<ChatStreamEvent> streamMessage(UUID ownerId, UUID chatId, String content, UUID requestId) {
+        return context(ownerId, chatId, requestId).flatMapMany(chat ->
+                recentHistory(chatId).flatMapMany(history -> streamTurn(history, ownerId, content, chat.getRequestId(),
+                        reply -> saveTurn(ownerId, chatId, history, content, reply, chat.getRequestId()).thenReturn(chatId))));
+    }
+
+    @Override
+    public Flux<ChatStreamEvent> streamEditedMessage(UUID ownerId, UUID chatId, UUID messageId, String content) {
+        return context(ownerId, chatId, null).flatMapMany(chat ->
+                messageRepository.findByIdAndChatIdAndDeletedAtIsNull(messageId, chatId)
+                .switchIfEmpty(Mono.error(new MessageNotFoundException(messageId)))
+                .flatMapMany(original -> {
+                    if (original.getRole() != com.trustworthyq.core.chat.enums.MessageRole.USER)
+                        return Flux.error(new com.trustworthyq.core.chat.exception.MessageNotEditableException(messageId));
+                    return recentHistory(chatId).flatMapMany(baseline ->
+                        messageRepository.findPageAfterCursor(chatId, original.getCreatedAt(), original.getId(), AI_HISTORY_LIMIT)
+                        .map(MessageResponse::from).collectList().flatMapMany(before ->
+                            streamTurn(List.copyOf(before.reversed()), ownerId, content, chat.getRequestId(), reply ->
+                                lockChat(ownerId, chatId).then(recentHistory(chatId))
+                                .filter(baseline::equals)
+                                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.CONFLICT,
+                                        "Диалог изменился во время генерации. Откройте его заново.")))
+                                .then(messageRepository.findByIdAndChatIdAndDeletedAtIsNull(messageId, chatId))
+                                .switchIfEmpty(Mono.error(new MessageNotFoundException(messageId)))
+                                .filter(current -> current.getUpdatedAt().equals(original.getUpdatedAt()))
+                                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.CONFLICT, "Сообщение уже изменено.")))
+                                .flatMap(current -> {
+                                    current.edit(content);
+                                    return messageRepository.save(current);
+                                })
+                                .flatMap(edited -> messageRepository.softDeleteAfter(chatId, edited.getCreatedAt(),
+                                            edited.getId(), edited.getUpdatedAt()))
+                                .then(Mono.defer(() -> messageRepository.save(MessageEntity.agentMessage(chatId, reply))))
+                                .flatMap(agent -> chatRepository.touch(chatId, agent.getCreatedAt()))
+                                .thenReturn(chatId).as(transaction::transactional))));
+                }));
+    }
+
+    private Mono<ChatEntity> context(UUID ownerId, UUID chatId, UUID requestId) {
         return chatRepository.findByIdAndOwnerId(chatId, ownerId)
                 .switchIfEmpty(Mono.error(new ChatNotFoundException(chatId)))
-                .then(recentHistory(chatId))
-                .flatMapMany(history -> streamTurn(history, ownerId, content, requestId,
-                        reply -> saveTurn(ownerId, chatId, history, content, reply).thenReturn(chatId)));
+                .map(chat -> {
+                    if (requestId != null && chat.getRequestId() != null && !requestId.equals(chat.getRequestId())) {
+                        throw new ResponseStatusException(HttpStatus.CONFLICT,
+                                "Для другого сбора создайте новый диалог.");
+                    }
+                    if (requestId != null) chat.setRequestId(requestId);
+                    return chat;
+                }).flatMap(chat -> chat.getRequestId() == null ? Mono.just(chat) : collections.completed(ownerId, chat.getRequestId()).thenReturn(chat));
     }
 
     @Override
     public Flux<ChatStreamEvent> streamNewChat(UUID ownerId, String content, UUID requestId) {
-        return streamTurn(List.of(), ownerId, content, requestId,
-                reply -> chatRepository.save(ChatEntity.create(ownerId, DefaultChatService.DEFAULT_TITLE))
-                        .flatMap(chat -> saveMessages(chat.getId(), content, reply).thenReturn(chat.getId()))
-                        .as(transaction::transactional));
+        return (requestId == null ? Mono.just(true) : collections.completed(ownerId, requestId).thenReturn(true)).flatMapMany(ready -> streamTurn(List.of(), ownerId, content, requestId,
+                reply -> {
+                    var chat = ChatEntity.create(ownerId, content.strip().substring(0, Math.min(80, content.strip().length())));
+                    chat.setRequestId(requestId);
+                    return (requestId == null ? Mono.empty() : collections.completed(ownerId, requestId).then()).then(chatRepository.save(chat))
+                            .flatMap(saved -> saveMessages(saved.getId(), content, reply).thenReturn(saved.getId()))
+                            .as(transaction::transactional);
+                }));
     }
 
     private Flux<ChatStreamEvent> streamTurn(List<MessageResponse> history, UUID ownerId, String content,
@@ -98,12 +144,20 @@ public class DefaultMessageService implements MessageService {
     }
 
     private Mono<MessageResponse> saveTurn(UUID ownerId, UUID chatId, List<MessageResponse> history,
-                                           String content, String reply) {
-        return lockChat(ownerId, chatId)
+                                           String content, String reply, UUID requestId) {
+        return (requestId == null ? Mono.empty() : collections.completed(ownerId, requestId).then())
+                .then(lockChat(ownerId, chatId))
                 .then(recentHistory(chatId))
                 .filter(history::equals)
                 .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.CONFLICT, "Chat changed during generation")))
-                .flatMap(current -> saveMessages(chatId, content, reply))
+                .flatMap(current -> {
+                    Mono<?> attachment = requestId == null ? Mono.empty()
+                            : chatRepository.attachRun(chatId, ownerId, requestId)
+                                .filter(count -> count == 1)
+                                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.CONFLICT,
+                                        "Контекст диалога изменился. Откройте его заново.")));
+                    return attachment.then(saveMessages(chatId, content, reply));
+                })
                 .as(transaction::transactional);
     }
 
@@ -152,7 +206,7 @@ public class DefaultMessageService implements MessageService {
     }
 
     public Mono<CursorPage<MessageResponse>> listMessages(UUID ownerId, UUID chatId, String cursor, Integer limit) {
-        int pageSize = (limit == null || limit <= 0) ? paginationProperties.messagePageSize() : limit;
+        int pageSize = Math.min(100, (limit == null || limit <= 0) ? paginationProperties.messagePageSize() : limit);
 
         return chatRepository.findByIdAndOwnerId(chatId, ownerId)
                 .switchIfEmpty(Mono.error(new ChatNotFoundException(chatId)))
@@ -182,6 +236,6 @@ public class DefaultMessageService implements MessageService {
         List<MessageResponse> responses = new ArrayList<>(pageItems.size());
         pageItems.forEach(message -> responses.add(MessageResponse.from(message)));
 
-        return new CursorPage<>(responses, nextCursor, hasMore);
+        return new CursorPage<>(List.copyOf(responses.reversed()), nextCursor, hasMore);
     }
 }

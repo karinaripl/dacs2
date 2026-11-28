@@ -9,6 +9,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -30,9 +31,14 @@ class MinioAuditReader {
         }
 
         var log = config.auditLog();
+        try (var body = client.getObject(request -> request.bucket(log.bucket()).key(log.key()))) {
+            return read(body, config);
+        }
+    }
+
+    Map<String, ObjectMetadata.AccessStatistics> read(InputStream body, S3SourceConfig config) throws IOException {
         Map<String, ObjectMetadata.AccessStatistics> statistics = new HashMap<>();
-        try (var body = client.getObject(request -> request.bucket(log.bucket()).key(log.key()));
-             var lines = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8))) {
+        try (var lines = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8))) {
             String line;
             while ((line = lines.readLine()) != null) {
                 if (!line.isBlank()) {
@@ -50,7 +56,11 @@ class MinioAuditReader {
         int status = api.path("statusCode").asInt(0);
         if (!"GetObject".equals(api.path("name").asString("")) || status < 200 || status >= 300
                 || !config.bucket().equals(api.path("bucket").asString("")) || key.isEmpty()
-                || !key.startsWith(config.prefix())) {
+                || !key.startsWith(config.prefix())
+                || (config.auditLog().bucket().equals(config.bucket()) && config.auditLog().key().equals(key))
+                // The collector reads every object itself. MinIO audit events include the access key;
+                // exclude the configured scanner identity so its own GETs cannot look like user activity.
+                || config.accessKey().equals(event.path("accessKey").asString(""))) {
             return;
         }
 

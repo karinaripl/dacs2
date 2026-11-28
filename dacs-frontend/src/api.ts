@@ -1,3 +1,4 @@
+import { t } from './i18n'
 export type ErrorKind = 'auth' | 'network' | 'server' | ''
 
 const API_BASE = import.meta.env.DEV
@@ -14,6 +15,19 @@ export class ApiError extends Error {
   }
 }
 
+export function readableError(detail: string, status?: number): string {
+  const text = detail.trim()
+  const technical = /exception|java\.|org\.|reactor\.|sql|stacktrace|connection refused|<html|<!doctype|HTTP \d|Backend|Ollama request failed/i.test(text)
+  if (!technical && text.length < 500 && /[а-яё]/i.test(text)) return text
+  if (status === 400 || status === 422) return t("Проверьте заполненные поля и повторите действие.")
+  if (status === 401) return t("Сессия завершилась. Войдите в систему.")
+  if (status === 403) return t("У вас нет доступа к этим данным или действию.")
+  if (status === 404) return t("Данные не найдены. Обновите список или выберите другой источник.")
+  if (status === 409) return t("Данные изменились. Обновите страницу и повторите действие.")
+  if (status === 429) return t("Слишком много запросов. Подождите немного и повторите попытку.")
+  return t("Не удалось выполнить действие. Повторите попытку. Если ошибка повторяется, проверьте состояние системы.")
+}
+
 async function requestResponse(path: string, init: RequestInit = {}): Promise<Response> {
   let response: Response
   try {
@@ -26,24 +40,25 @@ async function requestResponse(path: string, init: RequestInit = {}): Promise<Re
       redirect: 'manual',
       headers,
     })
-  } catch {
-    throw new ApiError('Не удалось связаться с Gateway. Проверьте, что сервис запущен, и повторите запрос.', 'network')
+  } catch (error) {
+    if (init.signal?.aborted) throw error
+    throw new ApiError(t("Система недоступна. Проверьте подключение и повторите запрос."), 'network')
   }
 
   if (response.status === 401 || response.status === 302 || response.status === 303 || response.type === 'opaqueredirect') {
-    throw new ApiError('Gateway требует авторизацию. Выполните вход через Keycloak и повторите запрос.', 'auth')
+    throw new ApiError(t("Сессия завершилась. Войдите в систему и повторите запрос."), 'auth')
   }
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
     if (response.headers.get('Content-Type')?.includes('application/problem+json')) {
       try {
         const problem = JSON.parse(detail) as { detail?: string }
-        if (problem.detail) throw new ApiError(problem.detail, 'server', response.status)
+        if (problem.detail) throw new ApiError(readableError(problem.detail, response.status), 'server', response.status)
       } catch (error) {
         if (error instanceof ApiError) throw error
       }
     }
-    throw new ApiError(`Core вернул HTTP ${response.status}${detail ? `: ${detail.slice(0, 220)}` : ''}`, 'server', response.status)
+    throw new ApiError(readableError(detail, response.status), 'server', response.status)
   }
   return response
 }
@@ -53,12 +68,12 @@ export async function requestJson<T>(path: string, init: RequestInit = {}): Prom
   if (response.status === 204) return undefined as T
   const contentType = response.headers.get('Content-Type') || ''
   if (!contentType.toLowerCase().includes('application/json')) {
-    throw new ApiError('Вместо JSON получен другой тип ответа. Возможно, Gateway перенаправил запрос на страницу авторизации.', 'auth')
+    throw new ApiError(t("Не удалось загрузить данные. Войдите в систему и повторите попытку."), 'auth')
   }
   try {
     return await response.json() as T
   } catch {
-    throw new ApiError('Сервер вернул некорректный JSON.', 'server')
+    throw new ApiError(t("Ответ системы не удалось прочитать. Повторите запрос."), 'server')
   }
 }
 
@@ -76,7 +91,7 @@ export async function streamChat(path: string, body: { content: string; requestI
     method: 'POST', body: JSON.stringify(body), signal, headers: { Accept: 'text/event-stream' },
   })
   if (!response.body || !response.headers.get('Content-Type')?.includes('text/event-stream')) {
-    throw new ApiError('Сервер не открыл поток ответа.', 'server')
+    throw new ApiError(t("Сервер не открыл поток ответа."), 'server')
   }
 
   const reader = response.body.getReader()
@@ -84,7 +99,9 @@ export async function streamChat(path: string, body: { content: string; requestI
   let buffer = ''
   try {
     while (true) {
+      signal.throwIfAborted()
       const { value, done } = await reader.read()
+      signal.throwIfAborted()
       buffer += decoder.decode(value, { stream: !done })
       let boundary = /\r?\n\r?\n/.exec(buffer)
       while (boundary) {
@@ -95,12 +112,12 @@ export async function streamChat(path: string, body: { content: string; requestI
         if (data) {
           const event = JSON.parse(data) as StreamEvent
           if (event.type === 'done') return event.chatId
-          if (event.type === 'error') throw new ApiError(event.text, 'server')
+          if (event.type === 'error') throw new ApiError(readableError(event.text), 'server')
           onEvent(event)
         }
         boundary = /\r?\n\r?\n/.exec(buffer)
       }
-      if (done) throw new ApiError('Ответ прервался до сохранения сообщения.', 'server')
+      if (done) throw new ApiError(t("Ответ прервался до сохранения сообщения."), 'server')
     }
   } finally {
     await reader.cancel().catch(() => {})

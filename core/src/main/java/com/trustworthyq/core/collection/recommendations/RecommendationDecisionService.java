@@ -39,9 +39,22 @@ public class RecommendationDecisionService {
                     return saved != null && applies(saved, detail, queue, basis.fingerprint(detail), now)
                             ? card.withStatus(saved.status()) : card;
                 }).toList();
-                return RecommendationService.page(run, queue.latest(), cards, status, type, sort, offset, limit);
+                var page = RecommendationService.page(run, queue.latest(), cards, status, type, sort, offset, limit);
+                var shown = page.items().stream().map(Recommendation::id).collect(java.util.stream.Collectors.toSet());
+                var previews = queue.entries().stream().filter(entry -> shown.contains(entry.recommendation().id()))
+                        .collect(java.util.stream.Collectors.toMap(entry -> entry.recommendation().id(),
+                                entry -> entry.objects().stream().limit(3).map(file ->
+                                        new FilePreview(file.path(), file.sizeBytes(), file.modifiedAt(), file.role())).toList()));
+                return new Page(page.requestId(), page.summary(), page.items(), page.nextOffset(),
+                        page.byStatus(), page.decisionsWritable(), previews);
             });
         });
+    }
+
+    public Mono<java.util.List<Recommendation>> forDocument(UUID owner, UUID run, String path) {
+        return recommendations.queue(owner,run).flatMap(queue -> decisions.decisions(owner,queue.implementationId()).collectMap(RecommendationDecision::recommendationId).map(stored -> queue.entries().stream()
+            .filter(detail -> detail.objects().stream().anyMatch(file -> path.equals(file.path())))
+            .map(detail -> { var previous=stored.get(detail.recommendation().id()); return queue.latest() && previous!=null && applies(previous,detail,queue,basis.fingerprint(detail),Instant.now()) ? detail.recommendation().withStatus(previous.status()) : detail.recommendation(); }).toList()));
     }
 
     public Mono<Detail> detail(UUID owner, UUID run, UUID id) {
@@ -65,7 +78,12 @@ public class RecommendationDecisionService {
         if (request.comment() != null && request.comment().length() > COMMENT_LIMIT) {
             return Mono.error(badRequest("Decision comment must not exceed 1000 characters"));
         }
-        return recommendations.queue(owner, run).flatMap(queue -> find(queue, id).flatMap(detail -> {
+        return recommendations.queue(owner, run).flatMap(queue -> find(queue, id)
+                .flatMap(detail -> decidePrepared(owner, run, detail, queue, request)));
+    }
+
+    Mono<Detail> decidePrepared(UUID owner, UUID run, Detail detail, SnapshotQueue queue, Request request) {
+        return Mono.defer(() -> {
             if (!queue.latest()) return Mono.error(conflict("Decisions require the latest completed collection run"));
             String fingerprint = basis.fingerprint(detail);
             if (!fingerprint.equals(request.basisFingerprint())) {
@@ -81,15 +99,15 @@ public class RecommendationDecisionService {
                 return Mono.error(badRequest("postponedUntil must be in the future and used only for POSTPONED"));
             }
             String comment = request.comment() == null || request.comment().isBlank() ? null : request.comment().strip();
-            var decision = new RecommendationDecision(UUID.randomUUID(), id, queue.implementationId(), owner,
+            var decision = new RecommendationDecision(UUID.randomUUID(), card.id(), queue.implementationId(), owner,
                     card.type(), request.status(), run, fingerprint, comment, now, now, until);
             return decisions.save(decision)
                     .switchIfEmpty(Mono.error(conflict("Collection or decision changed. Reload the recommendation.")))
                     .map(saved -> view(detail, fingerprint, saved));
-        }));
+        });
     }
 
-    private boolean applies(RecommendationDecision decision, Detail detail, SnapshotQueue queue,
+    boolean applies(RecommendationDecision decision, Detail detail, SnapshotQueue queue,
                             String fingerprint, Instant now) {
         return (decision.status() != Status.POSTPONED || decision.postponedUntil().isAfter(now))
                 && basis.matches(detail, queue.storageBasis(), decision.basisFingerprint(), fingerprint);

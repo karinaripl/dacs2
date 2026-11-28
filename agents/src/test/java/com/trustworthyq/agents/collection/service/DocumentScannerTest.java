@@ -89,4 +89,18 @@ class DocumentScannerTest {
         assertThat(evidence.complete()).isTrue();
         assertThat(evidence.references()).containsExactly("s3://docs/contracts/contract.pdf");
     }
+
+    @Test
+    void unsupportedLegacyExcelDoesNotClaimTemplatesOrDependenciesWereChecked() {
+        UUID retentionRule = UUID.randomUUID();
+        var scanner = new DocumentScanner("xls", "application/vnd.ms-excel", Map.of(retentionRule, "retention marker"));
+        scanner.feed(new byte[]{1, 2, 3}, 3);
+
+        var evidence = scanner.finish("etag");
+
+        assertThat(evidence.complete()).isFalse();
+        assertThat(evidence.text()).isFalse();
+        assertThat(evidence.evaluatedRules()).isEmpty();
+        assertThat(evidence.references()).isEmpty();
+    }
 }

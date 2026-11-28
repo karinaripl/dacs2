@@ -11,7 +11,7 @@
         </div>
         <div class="art-content">
             <div class="art-tag"><span></span> КОНТРОЛЬ ЖИЗНЕННОГО ЦИКЛА ДАННЫХ</div>
-            <h1><#if mode == "login">Данные под<br><em>контролем.</em><#else>Начните<br>с <em>порядка.</em></#if></h1>
+            <h1><#if mode == "login">Данные под<br><em>контролем</em><#else>Начните<br>с <em>порядка</em></#if></h1>
             <p>Единое пространство для управления корпоративными источниками и жизненным циклом данных.</p>
             <div class="art-visual" aria-hidden="true">
                 <div class="orbit orbit-one"></div>
@@ -48,14 +48,14 @@
     <section class="auth-side" aria-labelledby="dacs-title">
         <header class="auth-header">
             <a class="brand" href="${properties.homeUrl!'/'}" aria-label="DACS — главная">
-                <span class="brand-mark" aria-hidden="true"><span></span></span>
-                <span class="brand-word">DACS<span class="brand-dot">.</span></span>
+                <img class="brand-logo" src="${url.resourcesPath}/img/dacs-logo.png" alt="" />
+                <span class="brand-word">DACS</span>
             </a>
             <a class="auth-back" href="${properties.homeUrl!'/'}"><@glyph name="arrow-up-right" />На главную</a>
         </header>
         <div class="auth-card-wrap">
             <div class="auth-eyebrow"><span></span> SECURE ACCESS / DACS</div>
-            <h2 id="dacs-title">${title}<span>.</span></h2>
+            <h2 id="dacs-title">${title}</h2>
             <p class="auth-subtitle">${description}</p>
             <#if showMessage && message?has_content && (message.type != "warning" || !isAppInitiatedAction??)>
                 <div class="auth-feedback auth-feedback-${message.type}" role="alert">${kcSanitize(message.summary)?no_esc}</div>

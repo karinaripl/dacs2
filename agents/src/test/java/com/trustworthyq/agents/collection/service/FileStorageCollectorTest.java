@@ -67,6 +67,22 @@ class FileStorageCollectorTest {
         assertThat(files).extracting(ObjectMetadata::path).containsExactly("file:///document.txt");
     }
 
+    @Test
+    void countUsesSameFileScopeAsCollection() throws IOException {
+        Files.createDirectories(root.resolve("reports/nested"));
+        Files.writeString(root.resolve("reports/nested/file.txt"), "demo");
+        Files.writeString(root.resolve("reports/.DS_Store"), "ignored");
+        Files.writeString(root.resolve("outside.txt"), "outside");
+        Files.createSymbolicLink(root.resolve("reports/link.txt"), root.resolve("outside.txt"));
+        var files = new ArrayList<ObjectMetadata>();
+        var collector = collector();
+        assertThat(collector.count("{\"directory\":\"reports\"}")).isEqualTo(1L);
+        collector.collect("{\"directory\":\"reports\"}", files::add);
+        assertThat(files).hasSize(1);
+        assertThatThrownBy(() -> collector.count("{\"directory\":\"..\"}"))
+                .isInstanceOf(CollectionException.class);
+    }
+
     private FileStorageCollector collector() {
         return new FileStorageCollector(new JsonMapper(), root.toString(),
                 new PiiProperties(true, 256, 4096, Set.of("EMAIL")), new SimpleMeterRegistry());

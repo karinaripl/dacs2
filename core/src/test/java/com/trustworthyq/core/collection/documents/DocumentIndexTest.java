@@ -22,6 +22,15 @@ class DocumentIndexTest {
     private static final UUID RUN = UUID.randomUUID();
 
     @Test
+    void selectedDocumentUsesExactPathAndDoesNotChooseAnotherFile() {
+        var index = DocumentIndex.build(RUN, List.of(), files(), NOW);
+        assertThat(index.page(REPORT, "document", 0, 1).items())
+                .extracting(DocumentIndex.Item::path).containsExactly(REPORT);
+        assertThat(index.page("report", "document", 0, 1).items()).isEmpty();
+        assertThat(index.page("", "document", 0, 1).items()).isEmpty();
+    }
+
+    @Test
     void retentionPropagatesTransitivelyAndBlocksArchiveOfMatchedDocument() {
         var rule = new Template(UUID.randomUUID(), "Договор", "/contracts/", ".pdf", "", 365);
         var index = DocumentIndex.build(RUN, List.of(rule), files(), NOW);
@@ -47,6 +56,21 @@ class DocumentIndexTest {
 
         assertThat(index.nodes().get(CONTRACT).pending()).isTrue();
         assertThatThrownBy(() -> index.requireArchivable(CONTRACT, "etag")).isInstanceOf(ResponseStatusException.class);
+    }
+
+    @Test
+    void unsupportedContentEvidenceKeepsRetentionPendingAndGraphIncomplete() {
+        String legacyWorkbook = "s3://docs/contracts/legacy.xls";
+        var rule = new Template(UUID.randomUUID(), "Удержание", "/contracts/", ".xls", "secret marker", 365);
+        var unsupported = new Evidence(Set.of(), Set.of(), Set.of(), false, false, "etag");
+        var index = DocumentIndex.build(RUN, List.of(rule),
+                List.of(new Document(legacyWorkbook, NOW.minusSeconds(60), unsupported, "hash")), NOW);
+
+        assertThat(index.complete()).isFalse();
+        assertThat(index.nodes().get(legacyWorkbook).pending()).isTrue();
+        assertThat(index.blocked()).contains(legacyWorkbook);
+        assertThatThrownBy(() -> index.requireArchivable(legacyWorkbook, "etag"))
+                .isInstanceOf(ResponseStatusException.class);
     }
 
     @Test

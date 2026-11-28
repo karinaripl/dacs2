@@ -56,6 +56,17 @@ class S3Collector implements SourceCollector {
     }
 
     @Override
+    public Long count(String configJson) throws IOException {
+        S3SourceConfig config = json.readValue(configJson, S3SourceConfig.class);
+        try (S3Client client = authenticate(config)) {
+            return client.listObjectsV2Paginator(request -> request.bucket(config.bucket()).prefix(config.prefix()))
+                    .contents().stream().count();
+        } catch (S3Exception exception) {
+            throw new CollectionException("S3_HTTP_" + exception.statusCode(), exception);
+        }
+    }
+
+    @Override
     public void collect(String configJson, Map<UUID, String> contentRules, Consumer<ObjectMetadata> output) throws IOException {
         S3SourceConfig config = json.readValue(configJson, S3SourceConfig.class);
         try (S3Client client = authenticate(config)) {
@@ -95,6 +106,7 @@ class S3Collector implements SourceCollector {
         String extension = extension(object.key());
         GetObjectResponse response;
         DocumentScanner scanner;
+        com.trustworthyq.agents.collection.dto.DocumentEvidence documentEvidence;
         try (var body = client.getObject(request -> request.bucket(bucket).key(object.key()).ifMatch(object.eTag()))) {
             response = body.response();
             scanner = new DocumentScanner(extension, response.contentType(), contentRules);
@@ -102,6 +114,10 @@ class S3Collector implements SourceCollector {
             var sample = Timer.start(metrics);
             try {
                 hashes = ContentHashes.read(body, response.contentLength(), detector, piiTime, scanner);
+                documentEvidence = scanner.finish(response.eTag());
+                if (detector != null && scanner.usesExtractedText()) {
+                    piiTime.record(() -> detector.scanExtractedText(scanner.extractedText(), scanner.extractedTextComplete()));
+                }
                 pii = detector == null ? null : piiTime.record(detector::finish);
             } finally {
                 sample.stop(metrics.timer("dacs.s3.object.read", "pii", Boolean.toString(detector != null)));
@@ -134,7 +150,7 @@ class S3Collector implements SourceCollector {
                 owner == null || owner.id() == null || owner.id().isBlank() ? null
                         : new ObjectMetadata.Owner(owner.id(), owner.displayName()),
                 grants == null || (!acl.grants().isEmpty() && grants.isEmpty()) ? null : grants,
-                hashes.sha256(), hashes.simhash(), statistics, pii, scanner.finish(response.eTag()));
+                hashes.sha256(), hashes.simhash(), statistics, pii, documentEvidence);
     }
 
     private GetObjectAclResponse readAcl(S3Client client, String bucket, String key, String versionId) {

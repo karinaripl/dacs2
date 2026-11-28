@@ -1,6 +1,7 @@
 package com.trustworthyq.core.collection.pii;
 
 import com.trustworthyq.core.collection.service.CollectionService;
+import com.trustworthyq.core.collection.documents.DocumentIndex;
 import lombok.RequiredArgsConstructor;
 import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.stereotype.Service;
@@ -30,6 +31,7 @@ public class PiiResults {
     private final DatabaseClient database;
     private final JsonMapper json;
     private final CollectionService collections;
+    private final DocumentIndex documents;
 
     public Mono<Summary> summary(UUID owner, UUID run) {
         return collections.completed(owner, run).thenMany(database.sql(OBJECTS + """
@@ -60,7 +62,7 @@ public class PiiResults {
         int limit = Math.clamp(pageSize, 1, 200);
         long start = Math.max(0, offset);
         return collections.completed(owner, run).thenMany(database.sql(OBJECTS + """
-                        SELECT implementation_id, path, status, pii::text AS classification FROM objects
+                        SELECT implementation_id, path, status, pii::text AS classification, count(*) OVER() AS total FROM objects
                         WHERE (:filter = 'ALL' OR status = :filter OR
                                (:filter = 'FINDINGS' AND status IN ('DETECTED', 'REVIEW_REQUIRED')))
                           AND (:category = '' OR jsonb_exists(pii->'categories', :category))
@@ -73,15 +75,19 @@ public class PiiResults {
                     JsonNode pii = raw == null ? json.createObjectNode() : json.readTree(raw);
                     String path = row.get("path", String.class);
                     UUID impl = row.get("implementation_id", UUID.class);
-                    return new File(path == null ? null : path.substring(path.lastIndexOf('/') + 1), path,
+                    return new LocatedFile(impl, row.get("total", Long.class), new File(path == null ? null : path.substring(path.lastIndexOf('/') + 1), path,
                             row.get("status", String.class), strings(pii.path("categories")),
                             strings(pii.path("detectors")), pii.path("scan_complete").isBoolean()
                             ? pii.path("scan_complete").asBoolean() : null,
                             pii.path("scanner_version").isString() ? pii.path("scanner_version").asString() : null,
-                            "NEEDS_DETERMINATION", graph(impl, path));
+                            "NEEDS_DETERMINATION", graph(impl, path)));
                 }).all())
-                .collectList().map(items -> new Page(items.stream().limit(limit).toList(),
-                        items.size() > limit ? start + limit : null));
+                .collectList().flatMap(items -> {
+                    if (items.isEmpty()) return Mono.just(new Page(List.of(), null, 0L));
+                    return documents.load(owner, items.getFirst().implementation(), run).map(index ->
+                            new Page(items.stream().limit(limit).map(row -> row.file().withPolicy(index)).toList(),
+                                    items.size() > limit ? start + limit : null, items.getFirst().total()));
+                });
     }
 
     private static List<String> strings(JsonNode array) {
@@ -122,11 +128,24 @@ public class PiiResults {
     public record Summary(long total, long partiallyScanned, long notChecked, Map<String, Long> byStatus) {
     }
 
-    public record Page(List<File> items, Long nextOffset) {
+    public record Page(List<File> items, Long nextOffset, Long total) {
+        public Page(List<File> items, Long nextOffset) { this(items, nextOffset, null); }
     }
+
+    private record LocatedFile(UUID implementation, Long total, File file) {}
 
     public record File(String name, String path, String status, List<String> categories, List<String> detectors,
                        Boolean scanComplete, String scannerVersion, String retentionStatus, GraphLocation graph) {
+        File withPolicy(DocumentIndex.Index index) {
+            String policy = index.constraintFacts(path).map(facts -> {
+                if (facts.templates().stream().anyMatch(DocumentIndex.Match::active)) return "ACTIVE";
+                if (facts.needsScan()) return "RESCAN_REQUIRED";
+                if (facts.protectedByRetentionOrDependency()) return "DEPENDENCY";
+                if (!facts.templates().isEmpty()) return "EXPIRED";
+                return "NEEDS_DETERMINATION";
+            }).orElse("NEEDS_DETERMINATION");
+            return new File(name, path, status, categories, detectors, scanComplete, scannerVersion, policy, graph);
+        }
     }
 
     public record GraphLocation(UUID implId, String bucket, String prefix, String key) {

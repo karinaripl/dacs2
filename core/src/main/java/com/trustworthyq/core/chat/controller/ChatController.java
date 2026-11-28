@@ -51,6 +51,12 @@ public class ChatController {
         return chatService.getChat(UUID.fromString(jwt.getSubject()), chatId);
     }
 
+    @PatchMapping("/{chatId}")
+    public Mono<ChatResponse> renameChat(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID chatId,
+            @Valid @RequestBody com.trustworthyq.core.chat.dto.CreateChatTitleRequest request) {
+        return chatService.renameChat(UUID.fromString(jwt.getSubject()), chatId, request.title());
+    }
+
     @DeleteMapping("/{chatId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public Mono<Void> deleteChat(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID chatId) {

@@ -9,16 +9,10 @@ spring:
       server:
         webflux:
           routes:
-            - id: self-test
-              uri: http://localhost:${server.port:8765}
-              predicates:
-                - Path=/proxy/**
-              filters:
-                - StripPrefix=1
             - id: core
               uri: ${CORE_BASE_URL}
               predicates:
-                - Path=/api/**,/hello,/hello/**,/swagger-ui.html,/swagger-ui/**,/v3/api-docs/**
+                - Path=/api/**,/swagger-ui.html,/swagger-ui/**,/v3/api-docs/**
               filters:
                 - TokenRelay=
             - id: frontend

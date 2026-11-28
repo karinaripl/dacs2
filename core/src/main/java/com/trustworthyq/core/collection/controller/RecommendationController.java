@@ -17,6 +17,13 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class RecommendationController {
     private final RecommendationDecisionService recommendations;
+    private final com.trustworthyq.core.collection.recommendations.RecommendationJobs jobs;
+    @PostMapping("/bulk-jobs")
+    public Mono<com.trustworthyq.core.collection.recommendations.RecommendationJobs.Job> createJob(@AuthenticationPrincipal Jwt jwt,@PathVariable UUID requestId,@RequestBody com.trustworthyq.core.collection.recommendations.RecommendationJobs.Input input) { return jobs.create(UUID.fromString(jwt.getSubject()),requestId,input); }
+    @GetMapping("/bulk-jobs")
+    public reactor.core.publisher.Flux<com.trustworthyq.core.collection.recommendations.RecommendationJobs.Job> jobs(@AuthenticationPrincipal Jwt jwt,@PathVariable UUID requestId) { return jobs.list(UUID.fromString(jwt.getSubject()),requestId); }
+    @GetMapping("/bulk-jobs/{id}")
+    public Mono<com.trustworthyq.core.collection.recommendations.RecommendationJobs.Job> job(@AuthenticationPrincipal Jwt jwt,@PathVariable UUID requestId,@PathVariable UUID id) { return jobs.get(UUID.fromString(jwt.getSubject()),requestId,id); }
 
     @GetMapping
     public Mono<Page> page(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID requestId,

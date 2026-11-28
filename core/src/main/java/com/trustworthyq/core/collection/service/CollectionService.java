@@ -63,11 +63,12 @@ public class CollectionService {
         return implService.findById(ownerId, implId)
                 .thenMany(responses.history(ownerId, implId, start, pageSize + 1))
                 .collectList()
-                .map(items -> new RunHistoryPage(items.stream().limit(pageSize).toList(),
-                        items.size() > pageSize ? start + pageSize : null));
+                .zipWith(responses.historyCount(ownerId, implId))
+                .map(result -> new RunHistoryPage(result.getT1().stream().limit(pageSize).toList(),
+                        result.getT1().size() > pageSize ? start + pageSize : null, result.getT2()));
     }
 
-    public record RunHistoryPage(List<RunHistoryItem> items, Long nextOffset) {
+    public record RunHistoryPage(List<RunHistoryItem> items, Long nextOffset, long total) {
     }
 
     public Mono<List<JsonNode>> objects(UUID ownerId, UUID requestId, long offset, int limit, String piiStatus) {

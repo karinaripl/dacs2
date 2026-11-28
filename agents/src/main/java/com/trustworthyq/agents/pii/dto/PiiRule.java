@@ -17,7 +17,10 @@ public enum PiiRule {
 
     PiiRule(String expression, String method) {
         String boundary = name().equals("EMAIL") ? "[\\p{L}\\p{N}_.%+@-]" : "[\\p{L}\\p{N}]";
-        this.pattern = Pattern.compile("(?<!" + boundary + ")(?:" + expression + ")(?!" + boundary + ")");
+        String end = name().equals("EMAIL")
+                ? "(?![\\p{L}\\p{N}_%+@-]|\\.(?=[\\p{L}\\p{N}_.%+@-]))"
+                : "(?!" + boundary + ")";
+        this.pattern = Pattern.compile("(?<!" + boundary + ")(?:" + expression + ")" + end);
         this.method = method;
     }
 

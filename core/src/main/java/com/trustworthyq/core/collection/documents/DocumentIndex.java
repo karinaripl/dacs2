@@ -182,7 +182,9 @@ public class DocumentIndex {
                        Set<String> references, Set<String> referencedBy, List<Related> related) {}
     public record Related(String path, String kind, int sharedFragments) {}
     public record Similarity(String firstPath, String secondPath, int sharedFragments) {}
-    public record Page(UUID runId, List<Item> items, Long nextOffset, boolean complete) {}
+    public record Page(UUID runId, List<Item> items, Long nextOffset, boolean complete, Long total) {
+        public Page(UUID runId, List<Item> items, Long nextOffset, boolean complete) { this(runId, items, nextOffset, complete, null); }
+    }
 
     public record ConstraintFacts(List<Match> templates, boolean needsScan, boolean protectedByRetentionOrDependency,
                                   boolean graphComplete, Set<String> references, Set<String> referencedBy) {}
@@ -212,15 +214,20 @@ public class DocumentIndex {
         public Page page(String search, String mode, long offset, int requestedLimit) {
             int limit = Math.clamp(requestedLimit, 1, 100);
             long start = Math.max(0, offset);
-            boolean graph = "graph".equals(mode) || "linked".equals(mode);
-            var matching = nodes.values().stream().filter(node -> contains(node.path(), search))
+            boolean graph = "graph".equals(mode) || "linked".equals(mode) || "document".equals(mode);
+            var matching = nodes.values().stream().filter(node -> "document".equals(mode) ? node.path().equals(search) : contains(node.path(), search))
                     .filter(node -> !"matched".equals(mode) || node.pending() || !node.matches().isEmpty())
+                    .filter(node -> !"active".equals(mode) || node.matches().stream().anyMatch(Match::active))
+                    .filter(node -> !"expired".equals(mode) || !node.pending() && !node.matches().isEmpty() && node.matches().stream().noneMatch(Match::active))
+                    .filter(node -> !"unclassified".equals(mode) || !node.pending() && node.matches().isEmpty())
+                    .filter(node -> !"blocked".equals(mode) || blocked.contains(node.path()))
                     .filter(node -> !"linked".equals(mode) || !node.links().isEmpty() || incoming.containsKey(node.path()));
             if ("graph".equals(mode)) {
                 matching = matching.sorted(Comparator.comparingInt(node ->
                         !node.links().isEmpty() || incoming.containsKey(node.path()) ? 0 : !node.fingerprints().isEmpty() ? 1 : 2));
             }
-            var selected = matching.skip(start).limit(limit + 1L).toList();
+            var allMatches = matching.toList();
+            var selected = allMatches.stream().skip(start).limit(limit + 1L).toList();
             RelatedDocuments related = graph && !selected.isEmpty() ? new RelatedDocuments(nodes.values(), selected) : null;
             var items = selected.stream()
                     .map(node -> {
@@ -234,7 +241,7 @@ public class DocumentIndex {
                         return new Item(node.path(), node.matches(), node.pending(), blocked.contains(node.path()),
                                 node.links(), inbound, suggestions);
                     }).toList();
-            return new Page(runId, items.stream().limit(limit).toList(), items.size() > limit ? start + limit : null, complete);
+            return new Page(runId, items.stream().limit(limit).toList(), items.size() > limit ? start + limit : null, complete, (long) allMatches.size());
         }
 
         public void requireArchivable(String path, String eTag) {

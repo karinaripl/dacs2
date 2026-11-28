@@ -16,11 +16,14 @@ import static com.trustworthyq.agents.pii.dto.PiiResult.Status.*;
 
 public final class PiiDetector {
     private static final int CONTEXT = 48;
-    private static final Set<String> EXTENSIONS = Set.of("txt", "csv", "json", "xml");
+    private static final Set<String> EXTENSIONS = Set.of("txt", "md", "csv", "tsv", "json", "xml", "html",
+            "htm", "yaml", "yml", "log", "rst", "tex");
+    private static final Set<String> EXTRACTED_EXTENSIONS = Set.of("pdf", "docx", "xlsx", "pptx", "docm", "xlsm", "pptm");
     private final PiiProperties config;
     private final EnumSet<PiiRule> confirmed = EnumSet.noneOf(PiiRule.class);
     private final EnumSet<PiiRule> review = EnumSet.noneOf(PiiRule.class);
     private final Set<PiiRule> rules;
+    private final boolean extractedFormat;
     private final StringBuilder window = new StringBuilder();
     private final java.nio.charset.CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder();
     private final ByteBuffer trailing = ByteBuffer.allocate(4);
@@ -28,24 +31,37 @@ public final class PiiDetector {
     private long bytes;
     private int checked;
     private boolean firstCharacter = true;
+    private boolean extractedTextProvided;
 
     public PiiDetector(PiiProperties config, String extension, String contentType) {
         this.config = config;
         this.rules = config.enabledDetectors().stream().map(PiiRule::valueOf).collect(Collectors.toSet());
+        String normalizedExtension = extension.toLowerCase(Locale.ROOT);
         String type = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
+        if (!EXTRACTED_EXTENSIONS.contains(normalizedExtension)) {
+            if (type.startsWith("application/pdf")) normalizedExtension = "pdf";
+            else if (type.contains("officedocument")) normalizedExtension = "docx";
+        }
+        this.extractedFormat = EXTRACTED_EXTENSIONS.contains(normalizedExtension);
         if (!config.enabled() || rules.isEmpty()) {
             stopped = NOT_SCANNED;
-        } else if (!EXTENSIONS.contains(extension.toLowerCase(Locale.ROOT))
-                || !supportedContentType(type)) {
+        } else if ((!EXTENSIONS.contains(normalizedExtension) && !extractedFormat && !type.startsWith("text/"))
+                || !supportedContentType(type, normalizedExtension)) {
             stopped = UNSUPPORTED;
         }
     }
 
-    private static boolean supportedContentType(String type) {
+    private static boolean supportedContentType(String type, String extension) {
+        if (EXTRACTED_EXTENSIONS.contains(extension)) {
+            if (type.isEmpty() || type.startsWith("application/octet-stream") || type.startsWith("application/zip")) return true;
+            return extension.equals("pdf") ? type.startsWith("application/pdf")
+                    : type.contains("officedocument") || type.contains("ms-word")
+                    || type.contains("ms-excel") || type.contains("ms-powerpoint");
+        }
         String[] parts = type.split(";");
         String media = parts[0].strip();
         if (!(media.isEmpty() || media.startsWith("text/") || media.equals("application/json")
-                || media.equals("application/xml") || media.equals("application/octet-stream"))) {
+                || media.equals("application/xml") || media.equals("application/yaml") || media.equals("application/x-yaml") || media.equals("application/octet-stream"))) {
             return false;
         }
         for (String part : parts) {
@@ -58,7 +74,7 @@ public final class PiiDetector {
     }
 
     public void feed(byte[] chunk, int length) {
-        if (stopped != null) {
+        if (stopped != null || extractedFormat) {
             return;
         }
         int accepted = (int) Math.min(length, config.maxScanBytes() - bytes);
@@ -73,8 +89,22 @@ public final class PiiDetector {
         }
     }
 
+    /** Supplies text safely extracted from PDF/Office bytes already bounded by DocumentScanner. */
+    public void scanExtractedText(String text, boolean complete) {
+        if (!extractedFormat || stopped != null) return;
+        extractedTextProvided = true;
+        byte[] encoded = text.getBytes(StandardCharsets.UTF_8);
+        int accepted = (int) Math.min(encoded.length, config.maxScanBytes());
+        String acceptedText = new String(encoded, 0, accepted, StandardCharsets.UTF_8);
+        window.append(acceptedText);
+        bytes = accepted;
+        if (accepted < encoded.length || !complete || acceptedText.isBlank()) stopped = PARTIAL;
+        scan(true);
+    }
+
     public PiiResult finish() {
         try {
+            if (extractedFormat && !extractedTextProvided && stopped == null) stopped = UNSUPPORTED;
             if (stopped == null) {
                 decode(new byte[0], 0, true);
             }

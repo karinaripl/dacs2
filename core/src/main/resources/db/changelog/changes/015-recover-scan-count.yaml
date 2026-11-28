@@ -1,0 +1,22 @@
+databaseChangeLog:
+  - changeSet:
+      id: 015-recover-scan-count
+      author: codex
+      changes:
+        - sql:
+            sql: |
+              -- Restore initial count frames rejected by the previous response validator.
+              -- Only complete, contiguous data batches with matching reported totals qualify.
+              INSERT INTO agent_response_batches
+                (request_id, implementation_id, source_id, batch_index, status, items, total)
+              SELECT request_id, implementation_id, source_id, 0, 'BATCH', '[]'::jsonb, max(total)
+              FROM agent_response_batches
+              GROUP BY request_id, implementation_id, source_id
+              HAVING min(batch_index) = 1
+                 AND count(*) FILTER (WHERE status = 'FAILED') = 0
+                 AND count(*) FILTER (WHERE status = 'COMPLETED') = 1
+                 AND max(batch_index) FILTER (WHERE status = 'COMPLETED')
+                       = count(*) FILTER (WHERE status = 'BATCH') + 1
+                 AND max(total) IS NOT NULL
+                 AND sum(jsonb_array_length(items)) = max(total)
+              ON CONFLICT (request_id, batch_index) DO NOTHING;

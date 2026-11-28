@@ -10,6 +10,7 @@ import java.util.UUID;
 public interface ChatService {
     Mono<ChatResponse> createChat(UUID ownerId, String content);
     Mono<ChatResponse> getChat(UUID ownerId, UUID chatId);
+    Mono<ChatResponse> renameChat(UUID ownerId, UUID chatId, String title);
     Mono<Void> deleteChat(UUID ownerId, UUID chatId);
     Mono<CursorPage<ChatResponse>> listChats(UUID ownerId, String cursor, Integer limit);
 }
