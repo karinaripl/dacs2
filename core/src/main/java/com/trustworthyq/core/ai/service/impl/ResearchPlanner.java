@@ -7,7 +7,7 @@ import java.util.Locale;
 /** Deterministic intent hints and execution limits for one LLM research turn. */
 public final class ResearchPlanner {
     public static final int MAX_TOOL_CALLS = 8;
-    public static final int MAX_DURATION_SECONDS = 180;
+    public static final int MAX_DURATION_SECONDS = 900;
 
     private ResearchPlanner() {}
 
@@ -15,6 +15,7 @@ public final class ResearchPlanner {
         String text = prompt == null ? "" : prompt.toLowerCase(Locale.ROOT);
         if (containsAny(text, "весь сбор", "все файлы", "всё хранилище", "все хранилище", "сводк",
                 "проанализируй сбор", "проанализировать сбор", "анализ сбора", "анализируй сбор", "сбор целиком", "по сбору",
+                "последний сбор", "последнем сборе", "последнего сбора", "сбор данных",
                 "коллекци", "набора данных", "entire collection", "whole storage", "collection")) {
             return plan(Intent.COLLECTION, prompt, "getCollectionSummary", "проверить существенные статусы через getFilesByStatus",
                     "исследовать конкретные проблемные файлы через getFileEvidence");

@@ -145,16 +145,22 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                                 .map(repair -> {
                                     String repaired = answerVerifier.verifyAndRender(String.join("", repair), evidence);
                                     if (answerVerifier.isUnverified(repaired)) {
+                                        if (plan.intent() == ResearchPlanner.Intent.COLLECTION
+                                                && evidence.stream().anyMatch(entry -> "getCollectionSummary".equals(entry.tool()))) {
+                                            return "Развёрнутый вывод модели не удалось подтвердить; ниже приведена проверенная сводка по выбранному сбору.";
+                                        }
                                         return "Инструменты вернули данные, но агент не смог сослаться на них в проверяемом формате. Попробуйте задать вопрос конкретнее.";
                                     }
                                     return repaired;
                                 });
-                    }).flux());
+                    }).map(answer -> plan.intent() == ResearchPlanner.Intent.COLLECTION
+                            ? answerVerifier.appendCollectionSummary(answer, tools.evidenceLedger().snapshot())
+                            : answer).flux());
         } else {
             source = chatClient.prompt().system(POLICY).options(options()).messages(messages).user(prompt).stream().content();
         }
         return source
-                .timeout(Duration.ofMinutes(10))
+                .timeout(Duration.ofMinutes(20))
                 .onErrorMap(error -> !(error instanceof ResponseStatusException),
                         error -> new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Ollama request failed", error));
     }
