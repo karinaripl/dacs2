@@ -4,6 +4,7 @@ import com.trustworthyq.core.collection.documents.DocumentIndex.ConstraintFacts;
 import com.trustworthyq.core.collection.documents.DocumentIndex.Similarity;
 import com.trustworthyq.core.collection.scoring.AgingCalculator.Signal;
 import com.trustworthyq.core.collection.scoring.AgingCalculator.UsageEvidence;
+import com.trustworthyq.core.collection.scoring.AgingCalculator.CalculationTrace;
 import com.trustworthyq.core.collection.recommendations.RecommendationDecision.Status;
 
 import java.time.Instant;
@@ -70,7 +71,19 @@ public record Recommendation(UUID id, Type type, String title, String explanatio
                               UsageEvidence usage, List<Signal> signals, String piiStatus,
                               RetentionStatus retentionStatus, ConstraintFacts constraints,
                               Role role, String roleReason, Eligibility eligibility,
-                              List<Restriction> restrictions, UUID archiveId, DependencyAnalysis dependencyAnalysis) {}
+                              List<Restriction> restrictions, UUID archiveId, DependencyAnalysis dependencyAnalysis,
+                              CalculationTrace calculationTrace) {
+        public ObjectFacts(String path, Long sizeBytes, String sha256, String versionTag, Instant createdAt, Instant modifiedAt,
+                           Double agingScore, double rotScore, String agingState, String usageReason,
+                           UsageEvidence usage, List<Signal> signals, String piiStatus,
+                           RetentionStatus retentionStatus, ConstraintFacts constraints,
+                           Role role, String roleReason, Eligibility eligibility,
+                           List<Restriction> restrictions, UUID archiveId, DependencyAnalysis dependencyAnalysis) {
+            this(path, sizeBytes, sha256, versionTag, createdAt, modifiedAt, agingScore, rotScore, agingState,
+                    usageReason, usage, signals, piiStatus, retentionStatus, constraints, role, roleReason,
+                    eligibility, restrictions, archiveId, dependencyAnalysis, null);
+        }
+    }
 
     public record Detail(Recommendation recommendation, List<ObjectFacts> objects, List<Similarity> similarities,
                          String basisFingerprint, RecommendationDecision decision, Integer basisVersion) {}

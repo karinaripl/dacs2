@@ -126,6 +126,90 @@ class DocumentIndexTest {
     }
 
     @Test
+    void dependencyResearchKeepsDirectHopsSeparateFromTransitivePathsAndDetectsCycles() {
+        String a = "s3://docs/a.md";
+        String b = "s3://docs/b.md";
+        String c = "s3://docs/c.md";
+        var fileA = referenceFile(a, "./b.md");
+        var fileB = referenceFile(b, "./c.md");
+        var fileC = referenceFile(c, "./a.md");
+        var index = DocumentIndex.build(RUN, List.of(), List.of(fileA, fileB, fileC), NOW);
+
+        var outgoing = index.dependencyResearch(a, "OUTGOING", 5, 10).orElseThrow();
+
+        assertThat(outgoing.paths()).extracting(DocumentIndex.DependencyPath::targetPath)
+                .containsExactly(b, c, a);
+        assertThat(outgoing.paths()).extracting(DocumentIndex.DependencyPath::depth).containsExactly(1, 2, 3);
+        assertThat(outgoing.paths().get(0).edges()).hasSize(1);
+        assertThat(outgoing.paths().get(1).edges()).hasSize(2);
+        assertThat(outgoing.paths().get(2).cycle()).isTrue();
+        assertThat(outgoing.cyclesDetected()).isTrue();
+        assertThat(outgoing.complete()).isTrue();
+        assertThat(outgoing.paths().get(0).edges().getFirst()).satisfies(edge -> {
+            assertThat(edge.traversalFrom()).isEqualTo(a);
+            assertThat(edge.traversalTo()).isEqualTo(b);
+            assertThat(edge.referenceFromPath()).isEqualTo(a);
+            assertThat(edge.referenceToPath()).isEqualTo(b);
+            assertThat(edge.direction()).isEqualTo("OUTGOING");
+        });
+
+        var incoming = index.dependencyResearch(c, "INCOMING", 5, 10).orElseThrow();
+        assertThat(incoming.paths()).extracting(DocumentIndex.DependencyPath::targetPath).containsExactly(b, a, c);
+        assertThat(incoming.paths().getFirst().edges().getFirst().direction()).isEqualTo("INCOMING");
+        assertThat(incoming.paths().getFirst().edges().getFirst().referenceFromPath()).isEqualTo(b);
+        assertThat(incoming.paths().getFirst().edges().getFirst().referenceToPath()).isEqualTo(c);
+    }
+
+    @Test
+    void dependencyResearchMarksDepthAndNodeTruncationAndExcludesUnprovenMentions() {
+        String a = "s3://docs/a.md";
+        var index = DocumentIndex.build(RUN, List.of(), List.of(
+                referenceFile(a, "./b.md"),
+                referenceFile("s3://docs/b.md", "./c.md"),
+                referenceFile("s3://docs/c.md", "./d.md"),
+                new Document("s3://docs/d.md", NOW,
+                        new Evidence(Set.of("./ghost.md"), Set.of(), Set.of(), true, true, "d", Set.of(), null), "d-hash")
+        ), NOW);
+
+        var depthBounded = index.dependencyResearch(a, "OUTGOING", 1, 50).orElseThrow();
+        var nodeBounded = index.dependencyResearch(a, "OUTGOING", 5, 2).orElseThrow();
+
+        assertThat(depthBounded.paths()).hasSize(1);
+        assertThat(depthBounded.complete()).isFalse();
+        assertThat(depthBounded.limitations()).contains("TRAVERSAL_LIMIT_REACHED");
+        assertThat(nodeBounded.visitedNodes()).isEqualTo(2);
+        assertThat(nodeBounded.complete()).isFalse();
+        assertThat(nodeBounded.paths()).noneMatch(path -> path.targetPath().endsWith("ghost.md"));
+    }
+
+    @Test
+    void compareSeparatesExactBinaryIdentityFromFingerprintSimilarityAndReferenceEvidence() {
+        String firstPath = "s3://docs/first.md";
+        String secondPath = "s3://docs/second.md";
+        var first = new Document(firstPath, NOW, new Evidence(Set.of("./second.md"), Set.of(), Set.of(),
+                true, true, "first", Set.of("a", "b", "c"), Set.of("./second.md")), "hash-a");
+        var second = new Document(secondPath, NOW, new Evidence(Set.of(), Set.of(), Set.of(),
+                true, true, "second", Set.of("b", "c", "d"), Set.of()), "hash-b");
+        var index = DocumentIndex.build(RUN, List.of(), List.of(first, second), NOW);
+
+        var comparison = index.compare(firstPath, secondPath).orElseThrow();
+
+        assertThat(comparison.exactBinaryDuplicate()).isFalse();
+        assertThat(comparison.binaryHashAlgorithm()).isEqualTo("SHA-256");
+        assertThat(comparison.sharedTextFingerprints()).isEqualTo(2);
+        assertThat(comparison.fingerprintJaccard()).isEqualTo(0.5);
+        assertThat(comparison.textComparisonMethod()).isEqualTo("JACCARD_TEXT_FINGERPRINTS_V1");
+        assertThat(comparison.directReferenceEvidence()).containsExactly(
+                new DocumentIndex.ReferenceProof("./second.md", "DOCUMENT_LINK"));
+        assertThat(comparison.limitations()).isEmpty();
+    }
+
+    private static Document referenceFile(String path, String explicitLink) {
+        return new Document(path, NOW, new Evidence(Set.of(explicitLink), Set.of(), Set.of(), true, true,
+                path, Set.of(), Set.of(explicitLink)), path + "-hash");
+    }
+
+    @Test
     void fullGraphContainsAllNodesAndDeduplicatedTypedEdges() {
         String target = "s3://docs/reports/target.txt";
         String copy = "s3://docs/reports/target-copy.txt";

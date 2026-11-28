@@ -32,13 +32,22 @@ type FileFacts = {
   extension: string | null; sizeBytes: number | null; creationTime: string | null; modificationTime: string | null; lastAccessTime: string | null
   owner: { id: string | null; displayName: string | null } | null
   accessRights: { type: string | null; principal: string | null; permission: string | null }[] | null
-  accessStatistics: { successfulReads: number | null; lastReadTime: string | null; coverageStart: string | null; coverageEnd: string | null } | null
+  accessStatistics: { successfulReads: number | null; lastReadTime: string | null; coverageStart: string | null; coverageEnd: string | null; quality: string | null; qualityReason: string | null } | null
   sha256: string | null; simhash: string | null
 }
 type AgingAssessment = {
   path: string; u: number | null; b: number; s: number | null; status: string; usageReason: string
   signals: { rule: string; weight: number }[]; preferredPath: string | null; recommendation: string
   responseState: string; piiStatus: string | null
+  evidence: { usageBasis: string; auditQuality: string; coverageStart: string | null; coverageEnd: string | null
+    lastReadTime: string | null; successfulReads: number | null; usageKnown: boolean; usageReason: string
+    rotSignals: { rule: string; weight: number }[]; b: number; s: number | null; status: string
+    limitations: string[]; rotEvidenceComplete: boolean; coolingThreshold: number; obsoleteThreshold: number
+    trace: { schemaVersion: number; metrics: { metric: string; formulaVersion: string
+      inputs: { id: string; value: string | null; source: string; confidence: string; reason: string | null
+        observedAt: string | null; validFrom: string | null; validUntil: string | null }[]
+      rules: { ruleId: string; applied: boolean; evaluated?: boolean; coefficient: number; explanation: string }[]
+      intermediateValues: number[]; result: number | null; classification: string; limitations: string[] }[] } | null } | null
 }
 type DocumentItem = {
   path: string; templates: { id: string; name: string; retainUntil: string | null; active: boolean }[]
@@ -297,6 +306,30 @@ function FileDetails({ focus }: { focus: DocumentItem }) {
   const ageLabels: Record<string, string> = {
     ACTIVE: 'Активен', COOLING: 'Остывает', OBSOLETE: 'Устарел', INSUFFICIENT_DATA: 'Недостаточно данных',
   }
+  const qualityLabels: Record<string, string> = {
+    VERIFIED: 'подтверждён', INCOMPLETE: 'неполон', INVALID: 'недостоверен', NOT_PROVIDED: 'не предоставлен',
+  }
+  const confidenceLabels: Record<string, string> = {
+    CONFIRMED: 'подтверждён', INFERRED: 'выведен из данных', MISSING: 'отсутствует',
+    INCOMPLETE: 'неполон', INVALID: 'некорректен', CONFLICTING: 'противоречив',
+  }
+  const limitationLabels: Record<string, string> = {
+    OWNER_ACTIVITY_UNKNOWN: 'нет данных об активности владельца',
+    MODIFICATION_TIME_UNKNOWN: 'источник не предоставил дату изменения',
+    FILE_SIZE_UNKNOWN: 'источник не предоставил размер файла',
+    AUDIT_LOG_NOT_PROVIDED: 'журнал обращений не предоставлен',
+    AUDIT_QUALITY_NOT_PROVIDED: 'качество журнала не определено',
+    AUDIT_COVERAGE_NOT_DECLARED: 'период покрытия журнала не указан',
+    AUDIT_LOG_UNAVAILABLE: 'журнал обращений недоступен',
+    AUDIT_EVENTS_INVALID: 'журнал содержит некорректные события',
+    AUDIT_QUALITY_INCOMPLETE: 'журнал обращений неполон',
+    AUDIT_QUALITY_INVALID: 'журнал обращений содержит некорректные события',
+    AUDIT_COVERAGE_INVALID: 'период покрытия аудита некорректен',
+    AUDIT_COVERAGE_STALE: 'период покрытия аудита устарел',
+    AUDIT_READ_COUNT_MISSING: 'в аудите отсутствует счётчик чтений',
+    AUDIT_READ_OUTSIDE_COVERAGE: 'время чтения выходит за период аудита',
+    AUDIT_READ_STATISTICS_INCONSISTENT: 'счётчик чтений не согласуется с последним чтением',
+  }
   const usageLabel = aging ? usageLabels[aging.usageReason] ?? 'Основание оценки не определено' : 'Оценка недоступна'
   const preferred = focus.preferredPath ?? aging?.preferredPath ?? null
   return <section className="graph-file-details" aria-label="Подробности выбранного файла">
@@ -331,19 +364,48 @@ function FileDetails({ focus }: { focus: DocumentItem }) {
         <p><span className="result-badge">{ageLabels[aging.status] ?? aging.status}</span>
           {' · '}Скор старения S: {aging.s == null ? 'не рассчитан' : aging.s.toLocaleString('ru', { maximumFractionDigits: 1 })}
         </p>
-        <p className="recommendation-muted">{usageLabel}. Значения U и S остаются неизвестными, если история обращений не подтверждена.</p>
+        <p className="recommendation-muted">{usageLabel}. Качество аудита: {qualityLabels[aging.evidence?.auditQuality ?? facts?.accessStatistics?.quality ?? 'NOT_PROVIDED'] ?? 'не определено'}.
+          {!aging.evidence?.usageKnown && ' U и S не рассчитаны, потому что данных недостаточно.'}
+          {aging.evidence?.usageKnown && !aging.evidence.rotEvidenceComplete && ' ROT B рассчитан по подтверждённым сигналам; часть исходных признаков отсутствует.'}</p>
         <dl className="result-details">
-          <div><dt>Использование U</dt><dd>{aging.u == null ? 'Неизвестно' : aging.u.toLocaleString('ru', { maximumFractionDigits: 2 })}</dd></div>
-          <div><dt>ROT B</dt><dd>{aging.b.toLocaleString('ru', { maximumFractionDigits: 2 })}</dd></div>
+          <div><dt>Использование U</dt><dd>{aging.u == null ? 'Нет данных' : aging.u.toLocaleString('ru', { maximumFractionDigits: 2 })}</dd></div>
+          <div><dt>ROT B</dt><dd>{aging.b.toLocaleString('ru', { maximumFractionDigits: 2 })}{aging.evidence && !aging.evidence.rotEvidenceComplete ? ' · по доступным признакам' : ''}</dd></div>
           {facts?.accessStatistics?.successfulReads != null && <div><dt>Чтения по журналу</dt><dd>
             {new Intl.NumberFormat('ru').format(facts.accessStatistics.successfulReads)}
             {facts.accessStatistics.coverageStart && facts.accessStatistics.coverageEnd
               ? ` · ${date(facts.accessStatistics.coverageStart)} — ${date(facts.accessStatistics.coverageEnd)}` : ' · покрытие не указано'}
+            {facts.accessStatistics.quality ? ` · аудит ${qualityLabels[facts.accessStatistics.quality] ?? facts.accessStatistics.quality}` : ''}
           </dd></div>}
         </dl>
         {aging.signals.length > 0 && <ul className="result-signals" aria-label="Признаки оценки">
           {aging.signals.map(signal => <li key={signal.rule}>{signalLabels[signal.rule] ?? signal.rule} · вес {signal.weight}</li>)}
         </ul>}
+        {aging.evidence && <p className="recommendation-muted">
+          Статус рассчитан Core по S и порогам: охлаждение от {aging.evidence.coolingThreshold}, устаревание от {aging.evidence.obsoleteThreshold}.
+        </p>}
+        {aging.evidence?.limitations.length ? <p className="recommendation-muted">
+          Ограничения: {aging.evidence.limitations.map(item => limitationLabels[item] ?? item).join('; ')}
+        </p> : null}
+        {aging.evidence?.trace && <details className="graph-technical-details">
+          <summary>Трассировка расчёта · схема {aging.evidence.trace.schemaVersion}</summary>
+          {aging.evidence.trace.metrics.map(metric => <section key={`${metric.metric}-${metric.formulaVersion}`}>
+            <h4>{metric.metric} · {metric.formulaVersion}</h4>
+            <p>{metric.classification}{metric.result == null ? ' · результат не рассчитан' : ` · результат ${metric.result}`}</p>
+            {metric.inputs.length > 0 && <ul>{metric.inputs.map(fact => <li key={fact.id}>
+              {fact.id}: {fact.value ?? 'нет значения'} · {fact.source} · {confidenceLabels[fact.confidence] ?? fact.confidence}
+              {fact.reason ? ` · ${fact.reason}` : ''}
+            </li>)}</ul>}
+            {metric.rules.length > 0 && <ul>{metric.rules.map(rule => <li key={rule.ruleId}>
+              {rule.ruleId}: {rule.evaluated === false ? 'не оценено' : rule.applied ? 'применено' : 'не применено'} · коэффициент {rule.coefficient} · {rule.explanation}
+            </li>)}</ul>}
+            {metric.intermediateValues.length > 0 && <p className="recommendation-muted">
+              Промежуточные значения: {metric.intermediateValues.join(' → ')}
+            </p>}
+            {metric.limitations.length > 0 && <p className="recommendation-muted">
+              Ограничения расчёта: {metric.limitations.map(item => limitationLabels[item] ?? item).join('; ')}
+            </p>}
+          </section>)}
+        </details>}
       </> : <p>Оценка старения недоступна для выбранного результата.</p>}
       {preferred && <p className="graph-preferred-note">
         Предпочтительный файл в группе точных копий: <code>{preferred}</code>. Он выбран по более поздней дате изменения; при равенстве — по пути.

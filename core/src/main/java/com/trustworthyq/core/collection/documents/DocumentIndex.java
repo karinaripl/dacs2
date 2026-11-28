@@ -68,7 +68,7 @@ public class DocumentIndex {
                             WINDOW duplicates AS (PARTITION BY hash)
                         )
                         SELECT object::text AS object, created_at,
-                               hash IS NOT NULL AND modified < newest AS newer_duplicate,
+                               CASE WHEN hash IS NULL OR modified IS NULL THEN NULL ELSE modified < newest END AS newer_duplicate,
                                CASE WHEN hash IS NOT NULL AND copies > 1 THEN preferred END AS preferred
                         FROM ranked ORDER BY path
                         """).bind("run", snapshot).bind("owner", owner).map((row, ignored) -> {
@@ -85,7 +85,7 @@ public class DocumentIndex {
                             ? json.readValue(evidenceNode.toString(), Evidence.class) : null;
                     var createdAt = row.get("created_at", OffsetDateTime.class);
                     Instant asOf = createdAt == null ? Instant.now() : createdAt.toInstant();
-                    boolean newerDuplicate = Boolean.TRUE.equals(row.get("newer_duplicate", Boolean.class));
+                    Boolean newerDuplicate = row.get("newer_duplicate", Boolean.class);
                     String preferred = row.get("preferred", String.class);
                     var assessment = aging.assess(new ScoringObject(metadata, asOf, newerDuplicate, preferred));
                     return new Document(metadata.path("path").asString(null), instant(metadata.path("modificationTime")),
@@ -119,7 +119,8 @@ public class DocumentIndex {
         AccessStatistics access = accessNode.isObject() ? new AccessStatistics(
                 accessNode.path("successfulReads").isNumber() ? accessNode.path("successfulReads").asLong() : null,
                 instant(accessNode.path("lastReadTime")), instant(accessNode.path("coverageStart")),
-                instant(accessNode.path("coverageEnd"))) : null;
+                instant(accessNode.path("coverageEnd")), accessNode.path("quality").asString("INCOMPLETE"),
+                accessNode.path("qualityReason").asString(null)) : null;
         var size = metadata.path("sizeBytes");
         return new FileFacts(metadata.path("extension").asString(null), size.isNumber() ? size.asLong() : null,
                 instant(metadata.path("creationTime")), instant(metadata.path("modificationTime")),
@@ -276,7 +277,8 @@ public class DocumentIndex {
     public record Match(UUID id, String name, Instant retainUntil, boolean active) {}
     public record Owner(String id, String displayName) {}
     public record AccessGrant(String type, String principal, String permission) {}
-    public record AccessStatistics(Long successfulReads, Instant lastReadTime, Instant coverageStart, Instant coverageEnd) {}
+    public record AccessStatistics(Long successfulReads, Instant lastReadTime, Instant coverageStart, Instant coverageEnd,
+                                   String quality, String qualityReason) {}
     public record FileFacts(String extension, Long sizeBytes, Instant creationTime, Instant modificationTime,
                            Instant lastAccessTime,
                            Owner owner, List<AccessGrant> accessRights, AccessStatistics accessStatistics,
@@ -291,18 +293,145 @@ public class DocumentIndex {
                        boolean relatedComplete) {}
     public record Related(String path, String kind, int sharedFragments, String basis, String algorithm,
                           Double similarityPercent, String preferredPath, String preferredReason, int groupSize) {}
+    public record FileRelations(List<ReferenceEdge> directLinks, int directLinkCount, boolean directLinksComplete,
+                                List<Related> relationships, int relationshipCount, boolean relationshipsComplete,
+                                List<Match> retentionRules, int retentionRuleCount,
+                                boolean retentionRulesComplete, boolean scanPending) {}
+    public record FileData(FileFacts facts, AgingCalculator.Assessment aging, String preferredPath,
+                           FileRelations relations) {}
+    public record CollectionFileData(FileFacts facts, AgingCalculator.Assessment aging) {}
     public record Similarity(String firstPath, String secondPath, int sharedFragments) {}
     public record Page(UUID runId, List<Item> items, Long nextOffset, boolean complete) {}
     public record Graph(UUID runId, List<Item> items, List<GraphEdge> edges, boolean complete) {}
     public record GraphEdge(String fromPath, String toPath, String kind, boolean directed,
                             int sharedFragments, String basis, String algorithm,
                             List<ReferenceProof> evidence) {}
+    public record DependencyEdge(String traversalFrom, String traversalTo, String direction,
+                                 String referenceFromPath, String referenceToPath, String algorithm,
+                                 List<ReferenceProof> evidence) {}
+    public record DependencyPath(String targetPath, int depth, List<DependencyEdge> edges, boolean cycle) {}
+    public record DependencyResearch(String sourcePath, String direction, int maxDepth, int maxNodes,
+                                     int visitedNodes, List<DependencyPath> paths, boolean complete,
+                                     boolean sourceGraphComplete, boolean cyclesDetected,
+                                     List<String> limitations) {}
+    public record DocumentComparison(String firstPath, String secondPath, Boolean exactBinaryDuplicate,
+                                      String binaryHashAlgorithm, int sharedTextFingerprints,
+                                      int firstFingerprintCount, int secondFingerprintCount,
+                                      Double fingerprintJaccard, String textComparisonMethod,
+                                      List<ReferenceProof> directReferenceEvidence,
+                                      boolean textComparisonAvailable, List<String> limitations) {}
 
     public record ConstraintFacts(List<Match> templates, boolean needsScan, boolean protectedByRetentionOrDependency,
                                   boolean graphComplete, Set<String> references, Set<String> referencedBy) {}
 
     public record Index(UUID runId, Map<String, Node> nodes, Map<String, Set<String>> incoming,
                         Set<String> blocked, boolean complete) {
+        public Optional<DocumentComparison> compare(String firstPath, String secondPath) {
+            Node first = nodes.get(firstPath);
+            Node second = nodes.get(secondPath);
+            if (first == null || second == null) return Optional.empty();
+            String firstHash = first.hash();
+            String secondHash = second.hash();
+            Boolean exact = firstHash == null || firstHash.isBlank() || secondHash == null || secondHash.isBlank()
+                    ? null : firstHash.equalsIgnoreCase(secondHash);
+            Set<String> firstTokens = first.fingerprints();
+            Set<String> secondTokens = second.fingerprints();
+            Set<String> shared = new HashSet<>(firstTokens);
+            shared.retainAll(secondTokens);
+            Set<String> union = new HashSet<>(firstTokens);
+            union.addAll(secondTokens);
+            boolean textAvailable = !firstTokens.isEmpty() && !secondTokens.isEmpty();
+            Double jaccard = textAvailable && !union.isEmpty() ? (double) shared.size() / union.size() : null;
+            List<ReferenceProof> references = new ArrayList<>();
+            references.addAll(first.linkEvidence().getOrDefault(secondPath, List.of()).stream()
+                    .filter(proof -> "DOCUMENT_LINK".equals(proof.kind())).toList());
+            references.addAll(second.linkEvidence().getOrDefault(firstPath, List.of()).stream()
+                    .filter(proof -> "DOCUMENT_LINK".equals(proof.kind())).toList());
+            List<String> limitations = new ArrayList<>();
+            if (exact == null) limitations.add("BINARY_HASH_MISSING");
+            if (!textAvailable) limitations.add("TEXT_FINGERPRINTS_UNAVAILABLE");
+            if (!complete) limitations.add("COLLECTION_ANALYSIS_INCOMPLETE");
+            return Optional.of(new DocumentComparison(firstPath, secondPath, exact, "SHA-256",
+                    shared.size(), firstTokens.size(), secondTokens.size(), jaccard,
+                    textAvailable ? "JACCARD_TEXT_FINGERPRINTS_V1" : null,
+                    List.copyOf(references), textAvailable, List.copyOf(limitations)));
+        }
+
+        public Optional<DependencyResearch> dependencyResearch(String sourcePath, String direction,
+                                                               int requestedDepth, int requestedNodes) {
+            if (!nodes.containsKey(sourcePath)) return Optional.empty();
+            String mode = direction == null ? "" : direction.trim().toUpperCase(Locale.ROOT);
+            if (!Set.of("OUTGOING", "INCOMING", "BOTH").contains(mode)) {
+                throw new IllegalArgumentException("direction must be OUTGOING, INCOMING, or BOTH");
+            }
+            int maxDepth = Math.clamp(requestedDepth, 1, 5);
+            int maxNodes = Math.clamp(requestedNodes, 1, 50);
+            Map<String, List<DependencyEdge>> adjacency = new HashMap<>();
+            for (Node node : nodes.values()) {
+                node.linkEvidence().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+                    List<ReferenceProof> proof = entry.getValue().stream()
+                            .filter(item -> "DOCUMENT_LINK".equals(item.kind())).limit(5).toList();
+                    if (proof.isEmpty()) return;
+                    if ("OUTGOING".equals(mode) || "BOTH".equals(mode)) {
+                        adjacency.computeIfAbsent(node.path(), ignored -> new ArrayList<>()).add(
+                                new DependencyEdge(node.path(), entry.getKey(), "OUTGOING", node.path(), entry.getKey(),
+                                        "DOCUMENT_REFERENCE_EXTRACTION_V1", proof));
+                    }
+                    if ("INCOMING".equals(mode) || "BOTH".equals(mode)) {
+                        adjacency.computeIfAbsent(entry.getKey(), ignored -> new ArrayList<>()).add(
+                                new DependencyEdge(entry.getKey(), node.path(), "INCOMING", node.path(), entry.getKey(),
+                                        "DOCUMENT_REFERENCE_EXTRACTION_V1", proof));
+                    }
+                });
+            }
+            record Visit(String path, List<DependencyEdge> route, Set<String> ancestry) {}
+            var queue = new ArrayDeque<Visit>();
+            queue.add(new Visit(sourcePath, List.of(), Set.of(sourcePath)));
+            Set<String> expanded = new HashSet<>(Set.of(sourcePath));
+            List<DependencyPath> paths = new ArrayList<>();
+            boolean cycle = false;
+            boolean truncated = false;
+            while (!queue.isEmpty()) {
+                Visit visit = queue.removeFirst();
+                List<DependencyEdge> neighbors = adjacency.getOrDefault(visit.path(), List.of());
+                if (visit.route().size() >= maxDepth) {
+                    truncated |= !neighbors.isEmpty();
+                    continue;
+                }
+                for (DependencyEdge edge : neighbors) {
+                    String next = edge.traversalTo();
+                    List<DependencyEdge> route = new ArrayList<>(visit.route());
+                    route.add(edge);
+                    if (visit.ancestry().contains(next)) {
+                        cycle = true;
+                        paths.add(new DependencyPath(next, route.size(), List.copyOf(route), true));
+                        continue;
+                    }
+                    if (!expanded.add(next)) continue;
+                    if (expanded.size() > maxNodes) {
+                        expanded.remove(next);
+                        truncated = true;
+                        continue;
+                    }
+                    paths.add(new DependencyPath(next, route.size(), List.copyOf(route), false));
+                    if (route.size() < maxDepth) {
+                        Set<String> ancestry = new HashSet<>(visit.ancestry());
+                        ancestry.add(next);
+                        queue.addLast(new Visit(next, List.copyOf(route), Set.copyOf(ancestry)));
+                    } else {
+                        truncated |= !adjacency.getOrDefault(next, List.of()).isEmpty();
+                    }
+                }
+            }
+            List<String> limitations = new ArrayList<>();
+            if (!complete) limitations.add("SOURCE_GRAPH_INCOMPLETE");
+            if (truncated) limitations.add("TRAVERSAL_LIMIT_REACHED");
+            if (cycle) limitations.add("CYCLE_DETECTED");
+            return Optional.of(new DependencyResearch(sourcePath, mode, maxDepth, maxNodes,
+                    expanded.size(), List.copyOf(paths), !truncated && complete, complete, cycle,
+                    List.copyOf(limitations)));
+        }
+
         public Graph graph() {
             var relationIndex = new RelatedDocuments(nodes.values(), nodes.values(),
                     Math.min(RelatedDocuments.MAX_GRAPH_POSTINGS, nodes.size()));
@@ -360,6 +489,35 @@ public class DocumentIndex {
             return Optional.ofNullable(nodes.get(path)).map(node -> new ConstraintFacts(
                     List.copyOf(node.matches()), node.pending(), blocked.contains(path), complete,
                     Set.copyOf(node.links()), Set.copyOf(incoming.getOrDefault(path, Set.of()))));
+        }
+
+        public Optional<FileRelations> fileRelations(String path) {
+            Node node = nodes.get(path);
+            if (node == null) return Optional.empty();
+            var related = new RelatedDocuments(nodes.values(), List.of(node)).find(node, "ALL", 0, 30);
+            Set<String> inbound = incoming.getOrDefault(path, Set.of());
+            var allLinks = referenceEdges(node, inbound);
+            var links = allLinks.stream().limit(30).map(edge -> new ReferenceEdge(edge.fromPath(), edge.toPath(),
+                    edge.direction(), edge.algorithm(), edge.evidence().stream().limit(5).toList())).toList();
+            var rules = node.matches().stream().limit(50).toList();
+            return Optional.of(new FileRelations(links, allLinks.size(), allLinks.size() <= 30,
+                    related.items(), related.total(), related.complete(), rules, node.matches().size(),
+                    node.matches().size() <= 50, node.pending()));
+        }
+
+        public Optional<FileData> fileData(String path) {
+            Node node = nodes.get(path);
+            if (node == null) return Optional.empty();
+            return fileRelations(path).map(relations -> new FileData(node.facts(), node.aging(),
+                    node.preferredPath(), relations));
+        }
+
+        public List<CollectionFileData> collectionFileData() {
+            return nodes.values().stream().map(node -> new CollectionFileData(node.facts(), node.aging())).toList();
+        }
+
+        public int fileCount() {
+            return nodes.size();
         }
 
         public List<Similarity> similarDocuments() {
