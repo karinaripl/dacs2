@@ -8,6 +8,9 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 
 import java.util.UUID;
@@ -18,6 +21,15 @@ import java.util.UUID;
 public class RecommendationController {
     private final RecommendationDecisionService recommendations;
     private final com.trustworthyq.core.collection.recommendations.RecommendationJobs jobs;
+    @ExceptionHandler(ResponseStatusException.class)
+    public ResponseEntity<ProblemDetail> error(ResponseStatusException error) {
+        return ResponseEntity.of(error.getBody()).build();
+    }
+    @PostMapping("/selection")
+    public Mono<com.trustworthyq.core.collection.recommendations.RecommendationJobs.Selection> selection(@AuthenticationPrincipal Jwt jwt,
+            @PathVariable UUID requestId, @RequestBody com.trustworthyq.core.collection.recommendations.RecommendationJobs.SelectionInput input) {
+        return jobs.selection(UUID.fromString(jwt.getSubject()), requestId, input);
+    }
     @PostMapping("/bulk-jobs")
     public Mono<com.trustworthyq.core.collection.recommendations.RecommendationJobs.Job> createJob(@AuthenticationPrincipal Jwt jwt,@PathVariable UUID requestId,@RequestBody com.trustworthyq.core.collection.recommendations.RecommendationJobs.Input input) { return jobs.create(UUID.fromString(jwt.getSubject()),requestId,input); }
     @GetMapping("/bulk-jobs")

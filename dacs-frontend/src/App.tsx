@@ -3,7 +3,6 @@ import { Select } from './Select'
 import { t, locale } from './i18n'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { createPortal } from 'react-dom'
 import { NotificationProvider, useNotify } from './Notifications'
 import { ConfirmationProvider, useConfirm } from './ConfirmDialog'
 import { usePreferences, SettingsButton } from './Preferences'
@@ -151,19 +150,8 @@ function Brand() {
 }
 
 function IconButton({ label, children, onClick, disabled = false, expanded, controls }: { label: string; children: ReactNode; onClick?: () => void; disabled?: boolean; expanded?: boolean; controls?: string }) {
-  const trigger = useRef<HTMLSpanElement>(null)
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null)
-  function show() {
-    const bounds = trigger.current?.getBoundingClientRect()
-    if (bounds) setPosition({
-      left: Math.max(12, Math.min(bounds.left, window.innerWidth - 252)),
-      top: bounds.bottom + 44 > window.innerHeight ? bounds.top - 40 : bounds.bottom + 8,
-    })
-  }
-  return <span className="icon-action" ref={trigger} onPointerEnter={show} onPointerLeave={() => setPosition(null)}
-    onFocus={show} onBlur={() => setPosition(null)} onPointerDown={() => setPosition(null)}>
+  return <span className="icon-action">
     <button className="icon-button" type="button" aria-label={label} aria-expanded={expanded} aria-controls={controls} onClick={onClick} disabled={disabled}>{children}</button>
-    {position && createPortal(<span className="action-tooltip" role="tooltip" style={position}>{label}</span>, trigger.current?.closest('dialog') ?? document.body)}
   </span>
 }
 
@@ -776,7 +764,7 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
   const [openingChat, setOpeningChat] = useState(false)
   const [selectedChat, setSelectedChat] = useState<ChatRecord | null>(null)
   const scopeUnavailable = !openingChat && Boolean((selectedChat && (!attachmentRun || !attachmentImpl)) || attachmentRun && (availability.error || (availability.data && availability.data.status !== 'COMPLETED')))
-  const scopeChecking = openingChat || Boolean((selectedChat && (!attachmentRun || !attachmentImpl)) || attachmentRun && availability.loading)
+  const scopeChecking = openingChat || Boolean((selectedChat && (!attachmentRun || !attachmentImpl)) || attachmentRun && availability.loading && !availability.data)
 
   const [messages, setMessages] = useState<MessageRecord[]>([])
   const [messageCursor, setMessageCursor] = useState<string | null>(null)
@@ -811,6 +799,7 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
     if (job) next[key] = job; else delete next[key]
     jobsRef.current = next; setJobs(next)
   }
+  function getJob(key: string): Job | undefined { return jobsRef.current[key] }
   function finishJob(key: string, controller: AbortController) {
     if (jobsRef.current[key]?.controller === controller) updateJob(key, null)
   }
@@ -821,14 +810,30 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
   const sending = Boolean(draft)
   const [attachmentError, setAttachmentError] = useState(false)
   useEffect(() => { if (attachmentRun) setAttachmentError(false) }, [attachmentRun])
-  const [historyOpen, setHistoryOpen] = useState(() => window.matchMedia('(min-width: 1101px)').matches)
+  const [compactHistory, setCompactHistory] = useState(() => window.matchMedia('(max-width: 1100px)').matches)
+  const [historyOpen, setHistoryOpen] = useState(() => !window.matchMedia('(max-width: 1100px)').matches)
   const transcript = useRef<HTMLDivElement>(null)
   const historyControl = useRef<HTMLSpanElement>(null)
+  const historyPanel = useRef<HTMLElement>(null)
   useEffect(() => {
-    if (!historyOpen || !matchMedia('(max-width: 1100px)').matches) return
-    document.querySelector<HTMLElement>('.chats-list-panel .chat-list-select, .chat-history-close')?.focus({ preventScroll: true })
-    return () => historyControl.current?.querySelector('button')?.focus({ preventScroll: true })
-  }, [historyOpen])
+    const media = window.matchMedia('(max-width: 1100px)')
+    const resize = () => {
+      setCompactHistory(media.matches)
+      setHistoryOpen(false)
+    }
+    media.addEventListener('change', resize)
+    return () => media.removeEventListener('change', resize)
+  }, [])
+  useEffect(() => {
+    const panel = historyPanel.current
+    if (!historyOpen || !compactHistory || !panel) return
+    panel.querySelector<HTMLElement>('.chat-list-select, .chat-history-close')?.focus({ preventScroll: true })
+    return () => {
+      if (panel.contains(document.activeElement) || document.activeElement === document.body) {
+        historyControl.current?.querySelector('button')?.focus({ preventScroll: true })
+      }
+    }
+  }, [historyOpen, compactHistory])
   const followLatest = useRef(true)
   const [awayFromBottom, setAwayFromBottom] = useState(false)
   useEffect(() => () => { Object.values(jobsRef.current).forEach(job => job.controller.abort()) }, [])
@@ -947,11 +952,10 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
 
   async function generate(content: string, editId?: string) {
     const key = viewRef.current
-    if (jobsRef.current[key] || scopeUnavailable || scopeChecking) return
-    try { await requestJson<RunStatus>(collected(attachmentRun)) } catch { availability.refresh(); return }
+    if (getJob(key) || scopeUnavailable || scopeChecking) return
     const chat = selectedChat
     const controller = new AbortController()
-    const job: Job = { controller, prompt: content, reply: '', phase: 'ANALYZING', impl: attachmentImpl, run: attachmentRun, editId, sentAt: new Date().toISOString() }
+    const job: Job = { controller, prompt: content, reply: '', phase: 'CHECKING', impl: attachmentImpl, run: attachmentRun, editId, sentAt: new Date().toISOString() }
     setStopped(current => { const next = { ...current }; delete next[key]; return next })
     updateJob(key, job)
     delete recoveriesRef.current[key]; setRecoveries({ ...recoveriesRef.current })
@@ -959,8 +963,14 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
     setComposer(''); setEditingId(null); setError('')
     followLatest.current = true
     try {
+      const run = await requestJson<RunStatus>(collected(job.run), { signal: controller.signal })
+      if (run.status !== 'COMPLETED') throw new ApiError(t("Выберите завершённый сбор."), 'server', 409)
+      if (controller.signal.aborted) return
+      const pending = getJob(key)
+      if (!pending || pending.controller !== controller) return
+      updateJob(key, { ...pending, phase: 'ANALYZING' })
       const endpoint = chat ? `/api/chats/${chat.id}/messages/${editId ? editId + '/' : ''}stream` : '/api/chats/stream'
-      const chatId = await streamChat(endpoint, { content, requestId: attachmentRun || undefined }, update => {
+      const chatId = await streamChat(endpoint, { content, requestId: job.run || undefined }, update => {
         const current = jobsRef.current[key]
         if (!current || current.controller !== controller || controller.signal.aborted) return
         if (update.type === 'phase') updateJob(key, { ...current, phase: update.text })
@@ -977,6 +987,7 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
     } catch (err) {
       if (!controller.signal.aborted) {
         if (viewRef.current === key) {
+          if (getJob(key)?.phase === 'CHECKING') availability.refresh()
           if (!editId) setComposer(content)
           else { setEditingId(editId); setEditContent(content) }
           setErrorKind(errorKindOf(err))
@@ -1067,24 +1078,32 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
       <PageHeading title={t("Диалоги")} description={t("Анализируйте файлы и обсуждайте решения с агентом по выбранному сбору.")} action={
         <div className="chat-workspace-actions">
           {attachmentRun && <>
-            <button className="button button-light" type="button" disabled={scopeUnavailable || scopeChecking} onClick={() => onOpenPii(attachmentImpl, attachmentRun)}>
-              <ShieldCheck size={16} /> {t(" Персональные данные ")}</button>
-            <button className="button button-light" type="button" disabled={scopeUnavailable || scopeChecking} onClick={() => onOpenRecommendations(attachmentImpl, attachmentRun)}>
-              <FileSearch size={16} /> {t(" Рекомендации ")}</button>
+            <button className="button button-light" type="button" aria-label={t("Персональные данные")} title={t("Персональные данные")} disabled={scopeUnavailable || scopeChecking} onClick={() => onOpenPii(attachmentImpl, attachmentRun)}>
+              <ShieldCheck size={16} /><span>{t(" Персональные данные ")}</span></button>
+            <button className="button button-light" type="button" aria-label={t("Рекомендации")} title={t("Рекомендации")} disabled={scopeUnavailable || scopeChecking} onClick={() => onOpenRecommendations(attachmentImpl, attachmentRun)}>
+              <FileSearch size={16} /><span>{t(" Рекомендации ")}</span></button>
           </>}
-          <button className="button button-dark" type="button" onClick={startNewChat}><Plus size={16} /> {t(" Новый диалог")}</button>
+          <button className="button button-dark" type="button" aria-label={t("Новый диалог")} title={t("Новый диалог")} onClick={startNewChat}><Plus size={16} /><span>{t(" Новый диалог")}</span></button>
         </div>} />
       {error && <ApiNotice kind={errorKind} message={error} onRetry={() => selectedChat ? void loadMessages(selectedChat.id) : void loadChats()} />}
       {scopeUnavailable && <div className="unavailable-chat" role="alert"><AlertCircle size={20} /><div><strong>{t("Сбор недоступен")}</strong><p>{t("Источник или сбор удалён либо доступ к нему утрачен. Агент и переходы к результатам отключены.")}</p></div>{selectedChat && <button className="button button-light" onClick={() => void deleteChat(selectedChat)}><Trash2 size={16} />{t("Удалить диалог")}</button>}<button className="button button-light" onClick={availability.refresh}>{t("Проверить снова")}</button></div>}
       <section className={'chats-layout' + (historyOpen ? '' : ' chat-history-hidden')}>
-        <button className="chat-history-backdrop" type="button" aria-hidden={!historyOpen} tabIndex={-1} disabled={!historyOpen} aria-label={t("Закрыть историю диалогов")} onClick={() => setHistoryOpen(false)} />
-        <div className="chat-history-shell" aria-hidden={!historyOpen} inert={!historyOpen}><aside className="panel chats-list-panel" id="chat-history" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setHistoryOpen(false) } }}>
-          <div className="panel-header"><div><h2>{t("Ваши диалоги")}</h2></div><div className="chat-history-header-actions"><IconButton label={t("Обновить диалоги")} onClick={() => void loadChats()}><RefreshCw size={15} /></IconButton><button type="button" className="icon-button chat-history-close" aria-label={t("Закрыть историю диалогов")} onClick={() => setHistoryOpen(false)}><X size={16} /></button></div></div>
+        <button className="chat-history-backdrop" type="button" aria-hidden={!historyOpen || !compactHistory} tabIndex={-1} disabled={!historyOpen || !compactHistory} aria-label={t("Закрыть историю диалогов")} onClick={() => setHistoryOpen(false)} />
+        <div className="chat-history-shell" aria-hidden={!historyOpen} inert={!historyOpen}><aside ref={historyPanel} className="panel chats-list-panel" id="chat-history" role={compactHistory ? 'dialog' : undefined} aria-modal={compactHistory && historyOpen ? true : undefined} aria-labelledby="chat-history-title" onKeyDown={event => {
+          if (event.key === 'Escape') { event.stopPropagation(); setHistoryOpen(false) }
+          if (event.key === 'Tab' && compactHistory && historyOpen) {
+            const controls = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled)')].filter(element => element.getClientRects().length > 0)
+            const first = controls[0], last = controls[controls.length - 1]
+            if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+            if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+          }
+        }}>
+          <div className="panel-header"><div><h2 id="chat-history-title">{t("Ваши диалоги")}</h2></div><div className="chat-history-header-actions"><IconButton label={t("Обновить диалоги")} onClick={() => void loadChats()}><RefreshCw size={15} /></IconButton><button type="button" className="icon-button chat-history-close" aria-label={t("Закрыть историю диалогов")} onClick={() => setHistoryOpen(false)}><X size={16} /></button></div></div>
           {Object.entries({ ...recoveries, ...stopped, ...jobs }).filter(([key]) => !chats.some(chat => chat.id === key)).map(([key, job]) => <div className={'chat-list-item pending-chat' + (key === viewKey ? ' selected' : '')} key={key}><button className="chat-list-select" onClick={() => openPending(key)}><LoaderCircle className={jobs[key] ? 'spin' : ''} size={16} /><span><strong>{job.prompt}</strong><small>{jobs[key] ? t("Агент работает…") : stopped[key] ? t("Запрос остановлен") : t("Вопрос сохранён")}</small></span></button></div>)}
           {chatListLoading && chats.length === 0 ? <div className="loading-row">{t("Загрузка диалогов…")}</div> : chats.length ? <div className="chat-list">{chats.map((chat) => <div className={`chat-list-item ${selectedChat?.id === chat.id ? 'selected' : ''}`} key={chat.id}><button type="button" className="chat-list-select" title={chat.title} onClick={() => { if (window.matchMedia('(max-width: 1100px)').matches) setHistoryOpen(false); void openChat(chat) }}><MessageSquare className={jobs[chat.id] ? 'agent-active-icon' : ''} size={15} /><span><strong>{chat.title || t("Новый диалог")}</strong></span></button><div className="chat-history-meta"><time>{formatDate(chat.updatedAt)}</time><div className="chat-history-item-actions"><IconButton label={t("Переименовать диалог")} onClick={() => { setRenaming(chat); setRenameValue(chat.title) }}><Pencil size={14} /></IconButton><IconButton label={t("Удалить диалог")} onClick={() => void deleteChat(chat)}><Trash2 size={14} /></IconButton></div></div></div>)}</div> : <EmptyPanel icon={MessageSquare} title={t("Диалогов пока нет")} description={t("Начните новый диалог, чтобы он появился в истории.")} />}
           {hasMoreChats && <button className="button button-light load-more-button" type="button" disabled={chatListLoading} onClick={() => void loadChats(chatCursor, true)}>{chatListLoading ? t("Загрузка…") : t("Загрузить ещё диалоги")}</button>}
         </aside></div>
-        <section className="panel chat-thread-panel">
+        <section className="panel chat-thread-panel" inert={compactHistory && historyOpen}>
           <div className="chat-thread-heading"><div><span ref={historyControl} className="chat-history-toggle"><IconButton label={t("История")} expanded={historyOpen} controls="chat-history" onClick={() => setHistoryOpen(value => !value)}><MessageSquare size={18} /></IconButton></span><h2 title={selectedChat?.title}>{selectedChat?.title || t("Новый диалог")}</h2></div>{selectedChat && <IconButton label={t("Переименовать диалог")} onClick={() => { setRenaming(selectedChat); setRenameValue(selectedChat.title) }}><Pencil size={15} /></IconButton>}</div>
           <div className="chat-message-list" role="log" aria-label={t("Сообщения диалога")} aria-live={sending ? 'off' : 'polite'} ref={transcript} onScroll={event => {
             const panel = event.currentTarget
@@ -1114,9 +1133,10 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
               <article className="stored-message user-message">
                 <div className="stored-message-top"><span className="message-author"><UserRound size={15} />{t("Вы")}</span><time dateTime={draft.sentAt}>{formatDate(draft.sentAt)}</time><div className="stored-message-actions"><IconButton label={t("Скопировать сообщение")} onClick={() => void copyMessage(draft.prompt)}><Copy size={15} /></IconButton></div></div><p>{draft.prompt}</p>
               </article>
-              <article className="stored-message agent-message">
+              <article className="stored-message agent-message" aria-busy="true">
                 <div className="stored-message-top"><span className="message-author"><Bot size={15} />DACS Agent</span></div>
-                {draft.reply ? <AgentMessage content={draft.reply} /> : <p className="agent-working" role="status"><LoaderCircle className="agent-spinner spin" size={17} aria-hidden="true" />{draft.phase === 'ANALYZING' ? t("Агент анализирует выбранный сбор…") : t("Агент готовит ответ…")}</p>}
+                {draft.reply && <AgentMessage content={draft.reply} />}
+                <p className="agent-working" role="status"><LoaderCircle className="agent-spinner spin" size={17} aria-hidden="true" />{draft.phase === 'CHECKING' ? t("Проверяем доступность сбора…") : draft.reply ? t("Агент работает…") : draft.phase === 'ANALYZING' ? t("Агент анализирует выбранный сбор…") : t("Агент готовит ответ…")}</p>
               </article>
             </>}
             {interrupted && !draft && <div className="interrupted-turn">
@@ -1129,7 +1149,7 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
           {awayFromBottom && <button type="button" className="chat-jump-latest" aria-label={t("К последним сообщениям")} onClick={() => { const panel = transcript.current; if (panel) panel.scrollTo({ top: panel.scrollHeight, behavior: 'smooth' }); followLatest.current = true; setAwayFromBottom(false) }}><ArrowUp size={17} /></button>}
           {attachmentError && <div className="action-feedback error-feedback" role="alert">{t("Выберите источник и завершённый сбор перед отправкой вопроса.")}</div>}
           <form className="chat-composer" onSubmit={submitMessage}>
-            <textarea ref={composerField} aria-label={t("Сообщение")} onInput={event => { const field = event.currentTarget; field.style.height = 'auto'; field.style.height = Math.min(field.scrollHeight, 160) + 'px' }} value={composer} onChange={event => setComposer(event.target.value)} rows={1} disabled={sending || scopeUnavailable || scopeChecking}
+            <textarea ref={composerField} aria-label={t("Сообщение")} onInput={event => { const field = event.currentTarget; field.style.height = 'auto'; field.style.height = Math.min(field.scrollHeight, 160) + 'px' }} value={composer} onChange={event => setComposer(event.target.value)} rows={1} disabled={sending || scopeUnavailable || openingChat}
               placeholder={attachmentRun ? t("Спросите о файлах и рекомендациях…") : t("Задайте вопрос и добавьте сбор…")} onKeyDown={event => {
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault()
@@ -1157,7 +1177,7 @@ function ChatsPage({ items, initialAttachment, onOpenPii, onOpenRecommendations 
             <fieldset disabled={Boolean(selectedChat?.requestId)} className="chat-context-fields">
               <ConnectionPicker items={items} value={contextDraft.impl} onChange={id => setContextDraft({ impl: id, run: '' })} />
               <RunPicker key={contextDraft.impl} implId={contextDraft.impl} value={contextDraft.run}
-                onChange={run => setContextDraft(current => ({ ...current, run }))} completedOnly />
+                onChange={run => setContextDraft(current => ({ ...current, run }))} completedOnly inlineRefresh={false} />
             </fieldset>
             <div className="dialog-actions">
               {!selectedChat?.requestId && attachmentRun && <button className="button button-light" onClick={() => {
@@ -1257,7 +1277,7 @@ function HomePage() {
             updateLocation({ view: 'dependencies', run: selectedRun, document: path }, false)
           }} />}
         {active === 'dependencies' && <GraphPage items={data.implementations} implId={implId} runId={runId} target={graphTarget} onImpl={selectImpl} onRun={setRunId} />}
-        {active === 'archive' && <ArchivePage items={data.implementations} implId={implId} onImpl={selectImpl} onGraph={() => updateLocation({ view: 'dependencies', document: '' }, false)} />}
+        {active === 'archive' && <ArchivePage items={data.implementations} implId={implId} onImpl={selectImpl} />}
         <footer className="workspace-footer"><span>© DACS</span></footer>
       </div></div>
     </main>

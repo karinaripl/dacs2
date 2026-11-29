@@ -95,6 +95,23 @@ public class FilesystemArchive {
                 }).subscribeOn(Schedulers.boundedElastic()));
     }
 
+    public Mono<Void> delete(UUID owner, UUID impl, UUID id) {
+        return config(owner, impl).then(find(owner, impl, id, true))
+                .flatMap(entry -> Mono.fromCallable(() -> {
+                    try {
+                        Files.deleteIfExists(target(entry.id()));
+                    } catch (IOException failure) {
+                        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                                "Не удалось удалить архивную копию. Проверьте доступность хранилища и повторите попытку.", failure);
+                    }
+                    return entry;
+                }).subscribeOn(Schedulers.boundedElastic()))
+                .flatMap(entry -> database.sql("""
+                        DELETE FROM filesystem_archive WHERE owner_id = :owner AND impl_id = :impl AND id = :id
+                        """).bind("owner", owner).bind("impl", impl).bind("id", id).fetch().rowsUpdated())
+                .then().as(transaction::transactional);
+    }
+
     private Mono<String> config(UUID owner, UUID impl) {
         return implementations.findById(owner, impl).map(connection -> {
             if (!FILESYSTEM.equals(connection.getSourceId())) throw missing();

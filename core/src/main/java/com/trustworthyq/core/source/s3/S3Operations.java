@@ -122,6 +122,22 @@ public class S3Operations {
         return deleteArchive(owner, id, details, modified, false);
     }
 
+    Mono<Void> deleteCopy(UUID owner, UUID id, Details details) {
+        return execute(owner, id, (client, config) -> {
+            checkStorage(config, details);
+            var copy = head(client, details.destination(), details.archive().versionId());
+            if (copy != null) {
+                if (!identity(copy).equals(details.archive())) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, "Архивная копия изменилась. Обновите список.");
+                }
+                client.deleteObject(request -> request.bucket(details.destination().bucket())
+                        .key(details.destination().key()).versionId(details.archive().versionId())
+                        .overrideConfiguration(options -> options.putHeader("If-Match", details.archive().eTag())));
+            }
+            return true;
+        }).then();
+    }
+
     private Mono<Void> deleteArchive(UUID owner, UUID id, Details details, Instant modified, boolean dryRun) {
         return execute(owner, id, (client, config) -> {
             checkStorage(config, details);

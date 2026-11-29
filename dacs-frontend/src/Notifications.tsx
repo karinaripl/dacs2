@@ -18,6 +18,9 @@ export function useNotify(): Notify {
 export function NotificationProvider({ children }: { children: ReactNode }) {
   const location = useLocation()
   const section = location.pathname + ':' + (new URLSearchParams(location.search).get('view') ?? 'overview')
+  const scope = useRef({ section, epoch: 0 })
+  if (scope.current.section !== section) scope.current = { section, epoch: scope.current.epoch + 1 }
+  const epoch = scope.current.epoch
   const [items, setItems] = useState<Notification[]>([])
   const sequence = useRef(0)
   const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>())
@@ -28,10 +31,11 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     setItems(current => current.filter(item => item.id !== id))
   }, [])
   const notify = useCallback<Notify>((message, tone = 'success') => {
+    if (scope.current.epoch !== epoch) return
     const id = ++sequence.current
     setItems(current => [...current.slice(-2), { id, message, tone }])
     timers.current.set(id, setTimeout(() => dismiss(id), tone === 'error' || tone === 'warning' ? 4500 : 2600))
-  }, [dismiss])
+  }, [dismiss, epoch])
   useEffect(() => {
     const element = viewport.current
     if (!element || typeof element.showPopover !== 'function') return

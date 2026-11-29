@@ -50,7 +50,7 @@ async function requestResponse(path: string, init: RequestInit = {}): Promise<Re
   }
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
-    if (response.headers.get('Content-Type')?.includes('application/problem+json')) {
+    if (response.headers.get('Content-Type')?.includes('json')) {
       try {
         const problem = JSON.parse(detail) as { detail?: string }
         if (problem.detail) throw new ApiError(readableError(problem.detail, response.status), 'server', response.status)

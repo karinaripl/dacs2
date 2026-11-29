@@ -8,11 +8,13 @@ import { ArrowRight, MessageSquare, RefreshCw } from 'lucide-react'
 import { PageHeading } from './PageHeading'
 import { useNotify } from './Notifications'
 import { useConfirm } from './ConfirmDialog'
+import { useDecisionJobs } from './useDecisionJobs'
+import type { DecisionJob } from './useDecisionJobs'
 import { ApiError, requestJson } from './api'
 import { ArchiveButton, ConnectionPicker, Paging, RunPicker, Status, latestCompleted, collected, date, runLabels, url, useQuery } from './ResultsPages'
 import type { Connection, RunStatus } from './ResultsPages'
 import {
-  changedMessage, checkLabels, confidenceLabels, displayError, eligibilityLabels, evidenceLabels, findingLabels,
+  checkLabels, confidenceLabels, displayError, eligibilityLabels, evidenceLabels, findingLabels,
   formatBytes, formatNumber, formatScore, recommendationTypes, restrictionLabels, retentionLabels, signalLabels, statusLabels, usageLabels,
 } from './recommendations'
 import type {
@@ -83,13 +85,15 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
   const [bulkAction, setBulkAction] = useState<SavedStatus>('APPROVED')
   const [checked, setChecked] = useState<Set<string>>(() => new Set(restored.ids ?? []))
   const [selectionInfo, setSelectionInfo] = useState(restored.info ?? {})
-  type DecisionJob = { id: string; status: string; total: number; processed: number; saved: number; skipped: number; failedIds: string[]; error: string | null }
-  const [preparingJob, setPreparingJob] = useState(false)
-  const [decisionJob, setDecisionJob] = useState<DecisionJob | null>(null)
-  const jobRunning = decisionJob?.status === 'RUNNING'
-  const completedJob = useRef('')
-  const watchedJob = useRef('')
+  const [pendingRequests, setPendingRequests] = useState<Map<string, Set<string>>>(new Map())
+  const requests = useRef(new Map<string, Set<string>>())
+  const [bulkSubmitting, setBulkSubmitting] = useState(false)
+  const [pendingAll, setPendingAll] = useState<{ status: RecommendationStatus; type: string } | null>(null)
+  const observedJobs = useRef(new Set<string>())
+  const notifiedJobs = useRef(new Set<string>())
   const [status, setStatus] = useState<RecommendationStatus>(restored.status && statuses.includes(restored.status) ? restored.status : 'PENDING')
+  const currentStatus = useRef(status)
+  currentStatus.current = status
   const [type, setType] = useState(restored.type ?? '')
   const [sort, setSort] = useState<Sort>(restored.sort === 'SAVINGS' ? 'SAVINGS' : 'SIGNIFICANCE')
   const [offset, setOffset] = useState(Math.max(0, Number(restored.offset) || 0))
@@ -97,34 +101,42 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
     try { sessionStorage.setItem(storageKey, JSON.stringify({ ids: [...checked], info: selectionInfo, status, type, sort, offset })) } catch { /* Keep the current selection when storage is unavailable. */ }
   }, [checked, selectionInfo, status, type, sort, offset, storageKey])
   const [selected, setSelected] = useState('')
+  const currentSelection = useRef(selected)
+  currentSelection.current = selected
   const [action, setAction] = useState<SavedStatus | null>(null)
-  const [saving, setSaving] = useState(false)
-  const [notice, setNotice] = useState('')
   const [mutationError, setMutationError] = useState<unknown>()
   const base = collected(runId) + '/recommendations'
   const list = useQuery<RecommendationPage>(url(base, { type: type || null, status, sort, offset, limit: PAGE_SIZE }))
-  const jobHistory = useQuery<DecisionJob[]>(base + '/bulk-jobs')
-  useEffect(() => { const job = jobHistory.data?.find(item => item.status === 'RUNNING') ?? jobHistory.data?.[0]; if (job) { if (job.status === 'RUNNING') watchedJob.current = job.id; setDecisionJob(job) } }, [jobHistory.data])
-  useEffect(() => { if (!jobRunning) return; const timer = setInterval(jobHistory.refresh, 1000); return () => clearInterval(timer) }, [jobRunning, jobHistory.refresh])
+  const jobHistory = useDecisionJobs(base)
+  const activeJobs = jobHistory.jobs.filter(job => job.status === 'RUNNING')
+  const activeIds = new Set(activeJobs.flatMap(job => job.recommendationIds ?? []))
+  const pendingAllIds = pendingAll ? (list.data?.items ?? []).filter(card => card.status === pendingAll.status && (!pendingAll.type || card.type === pendingAll.type)).map(card => card.id) : []
+  const busyIds = new Set([...activeIds, ...pendingAllIds, ...[...pendingRequests.values()].flatMap(ids => [...ids])])
+  const activeKey = [...activeIds].sort().join(',')
+  const availableChecked = [...checked].filter(id => !busyIds.has(id))
+  const preparingJob = pendingRequests.size > 0
+  const saving = Boolean(selected && busyIds.has(selected))
+  const listBlocked = list.loading && (!list.data || list.changingPage)
+  const [invalidation, setInvalidation] = useState(0)
+  const appliedInvalidation = useRef(0)
   useEffect(() => {
-    if (!decisionJob || decisionJob.status === 'RUNNING' || completedJob.current === decisionJob.id) return
-    completedJob.current = decisionJob.id
-    let applied = completedJob.current === 'applied:' + decisionJob.id
-    try { applied = sessionStorage.getItem('dacs-job-applied:' + decisionJob.id) === 'yes' } catch { /* Use in-memory state. */ }
-    if (!applied && decisionJob.status === 'COMPLETED') {
-      let consumed: string[] = []
-      try { consumed = JSON.parse(sessionStorage.getItem('dacs-job-selection:' + decisionJob.id) ?? '[]'); sessionStorage.setItem('dacs-job-applied:' + decisionJob.id, 'yes') } catch { /* Selection recovery is optional; task progress remains on the server. */ }
-      setChecked(current => { const next = new Set(current); consumed.forEach(id => next.delete(id)); decisionJob.failedIds.forEach(id => next.add(id)); return next })
+    if (invalidation !== appliedInvalidation.current && !list.loading) {
+      appliedInvalidation.current = invalidation
+      list.refresh()
     }
-    list.refresh()
-    if (decisionJob.error) setMutationError(new Error(decisionJob.error))
-  }, [decisionJob, list.refresh])
+  }, [invalidation, list.loading, list.refresh])
+  useEffect(() => {
+    setChecked(current => {
+      if (![...current].some(id => activeIds.has(id))) return current
+      return new Set([...current].filter(id => !activeIds.has(id)))
+    })
+  }, [activeKey])
   const detailPath = selected ? base + '/' + encodeURIComponent(selected) : ''
   const detail = useQuery<RecommendationDetail>(detailPath)
   const detailId = useId()
   const detailPanel = useRef<HTMLDialogElement>(null)
-  const savingNow = useRef(false)
   const cards = (list.data?.items ?? []).filter(card => card.type !== 'KEEP')
+  const selectableCards = cards.filter(card => !busyIds.has(card.id))
   const filteredTotal = list.data ? (type ? list.data.summary.byType[type] ?? 0 : list.data.summary.total) : 0
   useEffect(() => {
     setSelectionInfo(current => {
@@ -135,6 +147,59 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
   }, [checked, list.data])
   const writable = list.data?.decisionsWritable === true && !list.error
   const currentDetail = detail.loading || detail.error ? undefined : detail.data
+  useEffect(() => {
+    if (!writable || !restored.ids?.length) return
+    const controller = new AbortController()
+    const original = new Set(restored.ids)
+    const queue = currentStatus.current
+    requestJson<{ ids: string[] }>(base + '/selection', { method: 'POST', signal: controller.signal,
+      body: JSON.stringify({ ids: [...original], status: queue }) }).then(result => {
+      if (controller.signal.aborted || currentStatus.current !== queue) return
+      const valid = new Set(result.ids)
+      setChecked(current => new Set([...current].filter(id => !original.has(id) || valid.has(id))))
+    }).catch(() => { /* Keep the selection on a network error; the server validates it again on submission. */ })
+    return () => controller.abort()
+  }, [base, writable, restored])
+
+  useEffect(() => {
+    let changed = false
+    for (const job of jobHistory.jobs) {
+      if (job.status === 'RUNNING') { observedJobs.current.add(job.id); continue }
+      if (notifiedJobs.current.has(job.id)) continue
+      notifiedJobs.current.add(job.id)
+      changed = true
+      if ((job.recommendationIds ?? []).includes(selected)) detail.refresh()
+      if (!observedJobs.current.has(job.id)) continue
+      const warning = job.status !== 'COMPLETED' || job.failedIds.length > 0 || job.skipped > 0
+      const message = job.total === 1 && job.saved === 1 ? savedMessages[job.decision]
+        : `${t('Обработка завершена')}. ${t('Сохранено:')} ${job.saved} · ${t('Пропущено:')} ${job.skipped} · ${t('Ошибок:')} ${job.failedIds.length}`
+      notify(job.error || message, warning ? 'warning' : 'success')
+    }
+    if (changed) setInvalidation(value => value + 1)
+  }, [jobHistory.jobs, selected, detail.refresh, notify])
+
+  function beginRequest(ids: string[]) {
+    const token = crypto.randomUUID()
+    requests.current.set(token, new Set(ids)); setPendingRequests(new Map(requests.current))
+    return token
+  }
+  function endRequest(token: string) {
+    requests.current.delete(token); setPendingRequests(new Map(requests.current))
+  }
+  function isBusy(id: string) {
+    return busyIds.has(id) || [...requests.current.values()].some(ids => ids.has(id))
+  }
+  function registerJob(job: DecisionJob) {
+    observedJobs.current.add(job.id)
+    jobHistory.register(job)
+    const submitted = new Set(job.recommendationIds ?? [])
+    setChecked(current => new Set([...current].filter(id => !submitted.has(id))))
+  }
+  function reportFailure(error: unknown, fallback?: string) {
+    const message = displayError(error, fallback)
+    if (!currentSelection.current) setMutationError(message)
+    else notify(message instanceof Error ? message.message : t('Не удалось сохранить решение. Повторите запрос.'), 'error')
+  }
 
   useEffect(() => {
     if (offset > 0 && !list.loading && !list.error && list.data?.items.length === 0) {
@@ -153,13 +218,11 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
     setOffset(0)
     setSelected('')
     setAction(null)
-    setNotice('')
     setMutationError(undefined)
   }
 
   function open(id: string, intent: SavedStatus | null = null) {
-    if (savingNow.current) return
-    setNotice('')
+    if (intent && isBusy(id)) return
     setMutationError(undefined)
     if (id === selected) {
       detailPanel.current?.scrollIntoView({ block: 'nearest' })
@@ -176,48 +239,49 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
   }
 
   async function save(input: DecisionInput) {
-    if (!currentDetail || !writable || savingNow.current || jobRunning) return
+    if (!currentDetail || !writable || isBusy(currentDetail.recommendation.id)) return
     if (input.status === 'APPROVED' && currentDetail.recommendation.canApprove !== true) return
-    savingNow.current = true
-    setSaving(true)
-    setMutationError(undefined)
-    setNotice('')
+    const snapshot = currentDetail
+    const token = beginRequest([snapshot.recommendation.id])
+    setSelected(''); setAction(null); setMutationError(undefined)
     try {
-      setPreparingJob(true)
-      const job = await requestJson<DecisionJob>(base + '/bulk-jobs', { method: 'POST', body: JSON.stringify({ ids: [currentDetail.recommendation.id], all: false, type: null, queueStatus: currentDetail.recommendation.status, decision: input.status, comment: input.comment, postponedUntil: input.postponedUntil, basisFingerprint: currentDetail.basisFingerprint }) })
-      try { sessionStorage.setItem('dacs-job-selection:' + job.id, JSON.stringify([currentDetail.recommendation.id])) } catch { /* Task remains durable on server. */ }
-      watchedJob.current = job.id; setDecisionJob(job); jobHistory.refresh()
-      setSelected(''); setAction(null)
-      notify(t('Обработка запущена. Можно перейти в другой раздел.'), 'info')
+      const job = await requestJson<DecisionJob>(base + '/bulk-jobs', { method: 'POST', body: JSON.stringify({ ids: [snapshot.recommendation.id], all: false, type: null, queueStatus: snapshot.recommendation.status, decision: input.status, comment: input.comment, postponedUntil: input.postponedUntil, basisFingerprint: snapshot.basisFingerprint }) })
+      registerJob(job)
     } catch (failure) {
-      if (failure instanceof ApiError && failure.status === 409) {
-        setAction(null)
-        setMutationError(new Error(changedMessage()))
-        reload()
-      } else {
-        setMutationError(displayError(failure, t("Не удалось сохранить решение. Повторите запрос.")))
-      }
-    } finally {
-      savingNow.current = false
-      setPreparingJob(false)
-      setSaving(false)
-    }
+      reportFailure(failure, t('Не удалось сохранить решение. Повторите запрос.'))
+      jobHistory.refresh()
+      if (failure instanceof ApiError && failure.status === 409) setInvalidation(value => value + 1)
+    } finally { endRequest(token) }
   }
 
   async function decideMany(action: SavedStatus, all: boolean) {
-    if (!writable || list.loading || savingNow.current || jobRunning) return
-    const count = all ? filteredTotal : checked.size
-    if (!count) return
+    if (!writable || listBlocked || bulkSubmitting) return
+    const ids = [...checked].filter(id => !isBusy(id))
+    if (!(all ? filteredTotal : ids.length)) return
     const label = action === 'APPROVED' ? t('Принять предложения') : action === 'REJECTED' ? t('Отклонить предложения') : t('Отложить на 7 дней')
-    if (!await confirm(`${label}: ${count}. ${t('Сохраняется только решение. Файловые операции выполняются отдельно.')}`, label)) return
-    savingNow.current = true; setPreparingJob(true); setSaving(true); setMutationError(undefined)
+    const question = all ? t('Применить решение ко всем доступным рекомендациям выбранного фильтра? Уже обрабатываемые рекомендации будут пропущены.')
+      : `${label}: ${ids.length}.`
+    if (!await confirm(question + ' ' + t('Сохраняется только решение. Файловые операции выполняются отдельно.'), label)) return
+    const token = beginRequest(all ? selectableCards.map(card => card.id) : ids)
+    if (all) setPendingAll({ status, type })
+    setBulkSubmitting(true); setMutationError(undefined)
     try {
-      const job = await requestJson<DecisionJob>(base + '/bulk-jobs', { method: 'POST', body: JSON.stringify({ ids: all ? [] : [...checked], all, type: type || null, queueStatus: status, decision: action }) })
-      try { sessionStorage.setItem('dacs-job-selection:' + job.id, JSON.stringify([...checked])) } catch { /* Task remains durable on server. */ }
-      watchedJob.current = job.id; setDecisionJob(job); jobHistory.refresh()
-      notify(t('Обработка запущена. Можно перейти в другой раздел.'), 'info')
-    } catch (error) { setMutationError(displayError(error)) }
-    finally { savingNow.current = false; setSaving(false); setPreparingJob(false) }
+      const job = await requestJson<DecisionJob>(base + '/bulk-jobs', { method: 'POST', body: JSON.stringify({ ids: all ? [] : ids, all, type: type || null, queueStatus: status, decision: action }) })
+      registerJob(job)
+    } catch (error) {
+      reportFailure(error)
+      jobHistory.refresh()
+      if (error instanceof ApiError && error.status === 409) {
+        setInvalidation(value => value + 1)
+        if (!all) {
+          try {
+            const valid = await requestJson<{ ids: string[] }>(base + '/selection', { method: 'POST', body: JSON.stringify({ ids, status }) })
+            const submitted = new Set(ids), available = new Set(valid.ids)
+            if (currentStatus.current === status) setChecked(current => new Set([...current].filter(id => !submitted.has(id) || available.has(id))))
+          } catch { /* Leave a recoverable selection when the service is unavailable. */ }
+        }
+      }
+    } finally { endRequest(token); setBulkSubmitting(false); if (all) setPendingAll(null) }
   }
 
   if (list.data && !list.data.summary.volumeUncertainty) {
@@ -236,56 +300,63 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
     <section className="panel results-panel recommendation-queue" aria-label={t("Очередь рекомендаций")}>
       <div className="recommendation-statuses" role="group" aria-label={t("Статус рекомендаций")}>
         {statuses.map(value => <button className={'button ' + (status === value ? 'button-dark' : 'button-light')}
-          key={value} type="button" aria-pressed={status === value} disabled={list.loading || saving || jobRunning} onClick={() => {
+          key={value} type="button" aria-pressed={status === value} disabled={listBlocked} onClick={() => {
             if (value !== status) { setChecked(new Set()); setStatus(value); resetView() }
           }}>
           {statusLabels[value]} {list.data && <span>{formatNumber(list.data.byStatus[value])}</span>}
         </button>)}
       </div>
       <div className="results-toolbar recommendation-filters">
-        <label className="results-field">{t("Тип рекомендации ")}<Select value={type} disabled={list.loading || saving || jobRunning} onChange={event => { setType(event.target.value); resetView() }}>
+        <label className="results-field">{t("Тип рекомендации ")}<Select value={type} disabled={listBlocked} onChange={event => { setType(event.target.value); resetView() }}>
             <option value="">{t("Все типы")}</option>
             {Object.entries(recommendationTypes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </Select>
         </label>
-        <label className="results-field">{t("Сортировка ")}<Select value={sort} disabled={list.loading || saving || jobRunning} onChange={event => { setSort(event.target.value as Sort); resetView() }}>
+        <label className="results-field">{t("Сортировка ")}<Select value={sort} disabled={listBlocked} onChange={event => { setSort(event.target.value as Sort); resetView() }}>
             <option value="SIGNIFICANCE">{t("По значимости")}</option>
             <option value="SAVINGS">{t("По потенциальной экономии")}</option>
           </Select>
         </label>
-        <button className="button button-light" type="button" disabled={list.loading || saving || jobRunning} onClick={reload}>
+        <button className="button button-light" type="button" disabled={listBlocked} onClick={reload}>
           <RefreshCw size={14} /> {t(" Обновить ")}</button>
       </div>
       {list.data && <p className="filtered-count" role="status">{t("Найдено по фильтру: ")}<strong>{(type ? list.data.summary.byType[type as keyof typeof list.data.summary.byType] ?? 0 : list.data.summary.total).toLocaleString(locale())}</strong> {t(" · на странице: ")}{cards.length}</p>}
       <Status {...list} error={displayError(list.error)} empty={list.data && cards.length === 0
         ? type ? t("Нет рекомендаций выбранного типа в этой очереди.") : t("В этой очереди нет рекомендаций.")
         : undefined} />
-      {checked.size > 0 && <aside className="selection-summary" aria-label={t("Выбранные рекомендации")} role="status"><div><strong>{t("Выбрано рекомендаций:")} {checked.size}</strong><span>{t("Файлов в группах:")} {Object.values(selectionInfo).reduce((sum, item) => sum + item.count, 0)} · {statusLabels[status]}</span></div><button className="button button-light" disabled={list.loading || saving || jobRunning} onClick={() => setChecked(new Set())}>{t("Снять выделение")}</button></aside>}
+      {checked.size > 0 && <aside className="selection-summary" aria-label={t("Выбранные рекомендации")} role="status"><div><strong>{t("Выбрано рекомендаций:")} {checked.size}</strong><span>{t("Файлов в группах:")} {Object.values(selectionInfo).reduce((sum, item) => sum + item.count, 0)} · {statusLabels[status]}</span></div><button className="button button-light" disabled={listBlocked} onClick={() => setChecked(new Set())}>{t("Снять выделение")}</button></aside>}
       <div className="recommendation-toolbar-row">
       {writable && ((list.data?.summary.total ?? 0) > 1 || checked.size > 0) && <section className="bulk-decisions" aria-label={t("Групповые решения")}>
-        <label className="checkbox-label"><input type="checkbox" aria-label={t("Выбрать все рекомендации на странице")} ref={element => { if (element) element.indeterminate = cards.some(card => checked.has(card.id)) && !cards.every(card => checked.has(card.id)) }} disabled={list.loading || saving || jobRunning} checked={cards.length > 0 && cards.every(card => checked.has(card.id))}
-          onChange={event => setChecked(current => { const next = new Set(current); cards.forEach(card => event.target.checked ? next.add(card.id) : next.delete(card.id)); return next })} />{t("Вся страница")}</label>
+        <label className="checkbox-label"><input type="checkbox" aria-label={t("Выбрать все рекомендации на странице")} ref={element => { if (element) element.indeterminate = selectableCards.some(card => checked.has(card.id)) && !selectableCards.every(card => checked.has(card.id)) }} disabled={listBlocked} checked={selectableCards.length > 0 && selectableCards.every(card => checked.has(card.id))}
+          onChange={event => setChecked(current => { const next = new Set(current); selectableCards.forEach(card => event.target.checked ? next.add(card.id) : next.delete(card.id)); return next })} />{t("Вся страница")}</label>
         <div className="bulk-controls">
-          <label><span className="sr-only">{t("Область решения")}</span><Select aria-label={t("Область решения")} value={bulkScope} disabled={list.loading || saving || jobRunning} onChange={event => setBulkScope(event.target.value)}><option value="selected">{t("Выбранные (")}{checked.size})</option><option value="all">{t("Все по фильтру")}</option></Select></label>
-          <label><span className="sr-only">{t("Решение")}</span><Select aria-label={t("Решение")} value={bulkAction} disabled={list.loading || saving || jobRunning} onChange={event => setBulkAction(event.target.value as SavedStatus)}><option value="APPROVED">{t("Принять")}</option><option value="REJECTED">{t("Отклонить")}</option><option value="POSTPONED">{t("Отложить на 7 дней")}</option></Select></label>
-          <button className="button button-dark" disabled={list.loading || saving || jobRunning || (bulkScope === 'selected' && !checked.size)} onClick={() => void decideMany(bulkAction, bulkScope === 'all')}>{saving ? t("Сохранение…") : t("Применить")}</button>
+          <label><span className="sr-only">{t("Область решения")}</span><Select aria-label={t("Область решения")} value={bulkScope} disabled={listBlocked} onChange={event => setBulkScope(event.target.value)}><option value="selected">{t("Выбранные (")}{checked.size})</option><option value="all">{t("Все по фильтру")}</option></Select></label>
+          <label><span className="sr-only">{t("Решение")}</span><Select aria-label={t("Решение")} value={bulkAction} disabled={listBlocked} onChange={event => setBulkAction(event.target.value as SavedStatus)}><option value="APPROVED">{t("Принять")}</option><option value="REJECTED">{t("Отклонить")}</option><option value="POSTPONED">{t("Отложить на 7 дней")}</option></Select></label>
+          <button className="button button-dark" disabled={listBlocked || bulkSubmitting || (bulkScope === 'all' && preparingJob) || (bulkScope === 'selected' && !availableChecked.length)} onClick={() => void decideMany(bulkAction, bulkScope === 'all')}>{bulkSubmitting ? t("Сохранение…") : t("Применить")}</button>
         </div>
       </section>}
-      <Paging compact totalPages={Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE))} index={offset / PAGE_SIZE} busy={list.loading || saving || jobRunning} hasNext={list.data?.nextOffset != null} onPage={page => setOffset(page * PAGE_SIZE)} onBack={() => setOffset(Math.max(0, offset - PAGE_SIZE))} onNext={() => { if (list.data?.nextOffset != null) setOffset(list.data.nextOffset) }} />
+      <Paging compact totalPages={Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE))} index={offset / PAGE_SIZE} busy={listBlocked} hasNext={list.data?.nextOffset != null} onPage={page => setOffset(page * PAGE_SIZE)} onBack={() => setOffset(Math.max(0, offset - PAGE_SIZE))} onNext={() => { if (list.data?.nextOffset != null) setOffset(list.data.nextOffset) }} />
       </div>
       {preparingJob && <section className="decision-job-progress" role="status"><div><strong>{t('Подготовка решений')}</strong><span>0%</span></div><progress max={100} value={0} /></section>}
-      {decisionJob && !preparingJob && <section className="decision-job-progress" aria-live="polite"><div><strong>{decisionJob.status === 'RUNNING' ? t('Применение решений') : decisionJob.status === 'COMPLETED' ? t('Обработка завершена') : t('Обработка прервана')}</strong><span>{Math.floor(decisionJob.processed * 100 / Math.max(1, decisionJob.total))}% · {decisionJob.processed} {t('из')} {decisionJob.total}</span></div><progress max={decisionJob.total || 1} value={decisionJob.processed} aria-label={t('Прогресс обработки решений')} /><p>{t('Сохранено:')} {decisionJob.saved} · {t('Пропущено:')} {decisionJob.skipped} · {t('Ошибок:')} {decisionJob.failedIds.length}</p><p className="form-help">{t('Прогресс сохраняется на сервере. Закрытие страницы не прерывает обработку.')}</p>{decisionJob.error && <p role="alert">{decisionJob.error}</p>}</section>}
-      {notice && !selected && <p className="action-feedback success-feedback" role="status">{notice}</p>}
+      {activeJobs.length > 0 && <section className="decision-jobs" aria-label={t('Фоновая обработка решений')}>
+        <p className="form-help">{t('Задач в обработке:')} {activeJobs.length}. {t('Можно продолжать работу с другими рекомендациями.')}</p>
+        <div className="decision-jobs-list">{activeJobs.map(job => <section key={job.id} className="decision-job-progress" aria-live="polite">
+          <div><strong>{actionLabels[job.decision] ?? t('Применение решений')}</strong><span>{Math.floor(job.processed * 100 / Math.max(1, job.total))}% · {job.processed} {t('из')} {job.total}</span></div>
+          <progress max={job.total || 1} value={job.processed} aria-label={t('Прогресс обработки решений')} />
+        </section>)}</div>
+      </section>}
+      <Status loading={false} error={displayError(jobHistory.error, t('Не удалось обновить состояние обработки. Повторяем подключение.'))} refresh={jobHistory.refresh} />
       {!selected && <Status loading={false} error={mutationError} />}
-      <div className="recommendation-list paged-content" aria-busy={list.loading} inert={list.loading}>
+      <div className="recommendation-list paged-content" aria-busy={list.loading} inert={listBlocked}>
         {cards.map(card => <article className="recommendation-item" key={card.id}>
           <div className="recommendation-item-head">
-            {writable && <label className="checkbox-label"><input type="checkbox" disabled={list.loading || saving || jobRunning} aria-label={t("Выбрать рекомендацию ") + systemText(card.title)}
+            {writable && <label className="checkbox-label"><input type="checkbox" disabled={listBlocked || busyIds.has(card.id)} aria-label={t("Выбрать рекомендацию ") + systemText(card.title)}
               checked={checked.has(card.id)} onChange={event => setChecked(current => { const next = new Set(current); if (event.target.checked) next.add(card.id); else next.delete(card.id); return next })} /><span className="sr-only">{t("Выбрать рекомендацию")}</span></label>}
             <div>
               <h3>{systemText(card.title)}</h3>
               <p className="recommendation-muted">{findingLabel(card)} · {objectSummary(card)}</p>
             </div>
+            {busyIds.has(card.id) && <span className="result-badge recommendation-processing" role="status">{t('Обрабатывается')}</span>}
             {card.evidence === 'PRELIMINARY' && <span className="recommendation-evidence">{evidenceLabels.PRELIMINARY}</span>}
           </div>
           {list.data?.filePreviews?.[card.id]?.length ? <div className="recommendation-file-preview">
@@ -301,35 +372,34 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
           <p><strong>{t("Следующий шаг:")}</strong> {systemText(card.action)}</p>
           <div className="result-actions">
             <button className="button button-light" type="button" aria-expanded={card.id === selected}
-              aria-controls={card.id === selected ? detailId : undefined} disabled={list.loading || saving || jobRunning} onClick={() => open(card.id)}>
+              aria-controls={card.id === selected ? detailId : undefined} disabled={listBlocked} onClick={() => open(card.id)}>
               {t(" Подробнее ")}</button>
-            {writable && <DecisionButtons status={card.status} busy={list.loading || saving || jobRunning}
+            {writable && <DecisionButtons status={card.status} busy={listBlocked || busyIds.has(card.id)}
               approvable={card.canApprove === true} onChoose={value => open(card.id, value)} />}
           </div>
         </article>)}
       </div>
-      <Paging compact totalPages={Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE))} index={offset / PAGE_SIZE} busy={list.loading || saving || jobRunning} hasNext={list.data?.nextOffset != null} onPage={page => setOffset(page * PAGE_SIZE)} onBack={() => setOffset(Math.max(0, offset - PAGE_SIZE))} onNext={() => { if (list.data?.nextOffset != null) setOffset(list.data.nextOffset) }} />
+      <Paging compact totalPages={Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE))} index={offset / PAGE_SIZE} busy={listBlocked} hasNext={list.data?.nextOffset != null} onPage={page => setOffset(page * PAGE_SIZE)} onBack={() => setOffset(Math.max(0, offset - PAGE_SIZE))} onNext={() => { if (list.data?.nextOffset != null) setOffset(list.data.nextOffset) }} />
     </section>
     {selected && <dialog className="panel results-panel recommendation-detail" ref={detailPanel} id={detailId}
       aria-label={t("Подробности рекомендации")} onCancel={event => {
         event.preventDefault()
-        if (!saving) { setSelected(''); setAction(null); setMutationError(undefined) }
+        setSelected(''); setAction(null); setMutationError(undefined)
       }}>
       <div className="panel-header">
         <h2>{t("Подробности рекомендации")}</h2>
-        <DialogClose disabled={saving} onClose={() => { setSelected(''); setAction(null); setMutationError(undefined) }} />
+        <DialogClose onClose={() => { setSelected(''); setAction(null); setMutationError(undefined) }} />
       </div>
-      {notice && <p className="action-feedback success-feedback" role="status">{notice}</p>}
       {!action && <Status loading={false} error={mutationError} />}
       <Status {...detail} error={displayError(detail.error, t("Не удалось загрузить подробности рекомендации."))} />
       {currentDetail && <DetailContent key={selected} detail={currentDetail} implId={implId} writable={writable}
-        busy={list.loading || saving || jobRunning} onGraph={onGraph} onChoose={value => { setMutationError(undefined); setAction(value) }}
-        onArchived={() => { setNotice(t("Архивная копия создана. Исходный файл сохранён.")); reload() }} />}
+        busy={listBlocked || saving} onGraph={onGraph} onChoose={value => { setMutationError(undefined); setAction(value) }}
+        onArchived={() => { notify(t("Архивная копия создана. Исходный файл сохранён.")); reload() }} />}
       {action && detail.error != null && <button className="text-action" type="button" onClick={() => setAction(null)}>
         {t(" Отменить выбор действия ")}</button>}
     </dialog>}
     {action && currentDetail && <DecisionDialog key={selected + action} detail={currentDetail} action={action}
-      busy={list.loading || saving || jobRunning} writable={writable} error={mutationError} onCancel={() => {
+      busy={listBlocked || saving} writable={writable} error={mutationError} onCancel={() => {
         setAction(null); setMutationError(undefined)
       }} onSave={input => void save(input)} />}
   </>
@@ -582,10 +652,10 @@ function DecisionDialog({ detail, action, busy, writable, error, onCancel, onSav
 
   return <dialog className="panel recommendation-dialog" ref={dialog} aria-labelledby={heading} onCancel={event => {
     event.preventDefault()
-    if (!busy) onCancel()
+    onCancel()
   }}>
     <form onSubmit={submit}>
-      <div className="dialog-header"><h2 id={heading}>{action === 'APPROVED' ? t("Согласиться с предложением") : actionLabels[action] + t(" рекомендацию")}</h2><DialogClose onClose={onCancel} disabled={busy} /></div>
+      <div className="dialog-header"><h2 id={heading}>{action === 'APPROVED' ? t("Согласиться с предложением") : actionLabels[action] + t(" рекомендацию")}</h2><DialogClose onClose={onCancel} /></div>
       <p><strong>{systemText(detail.recommendation.title)}</strong></p>
       {action === 'APPROVED' && <>
         <p>{systemText(detail.recommendation.action)}.</p>
@@ -602,7 +672,7 @@ function DecisionDialog({ detail, action, busy, writable, error, onCancel, onSav
       {!canSubmit && <p className="action-feedback" role="status">{t("Сохранение решения сейчас недоступно. Обновите рекомендацию.")}</p>}
       <Status loading={false} error={validation ? new Error(validation) : error} />
       <div className="result-actions">
-        <button className="button button-light" type="button" disabled={busy} onClick={onCancel}>{t("Отмена")}</button>
+        <button className="button button-light" type="button" onClick={onCancel}>{t("Отмена")}</button>
         <button className="button button-dark" type="submit" disabled={busy || !canSubmit}>
           {busy ? t("Сохранение…") : actionLabels[action]}
         </button>

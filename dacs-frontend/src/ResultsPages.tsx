@@ -2,7 +2,8 @@ import { Select } from './Select'
 import { t, locale } from './i18n'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { Archive, Plus, ArrowLeft, ArrowRight, File, RefreshCw } from 'lucide-react'
+import { Archive, Plus, ArrowLeft, ArrowRight, File, RefreshCw, Trash2, ChevronRight } from 'lucide-react'
+import { ArchiveCreateDialog } from './ArchiveCreateDialog'
 import { DocumentInfoDialog } from './DocumentWorkspace'
 import { DialogClose } from './DialogControls'
 import { duration } from './i18n'
@@ -10,8 +11,7 @@ import { PageHeading } from './PageHeading'
 import { useNotify } from './Notifications'
 import { useConfirm } from './ConfirmDialog'
 import { ApiError, KEYCLOAK_LOGIN_URL, requestJson, requestVoid } from './api'
-import { signalLabels, usageLabels } from './recommendations'
-import { graphCoverageMessage, referenceProofLabel, relationLabel, runUnavailableMessage, uniqueGraphEdges } from './dependencyGraph'
+import { referenceProofLabel, relationLabel, runUnavailableMessage, uniqueGraphEdges } from './dependencyGraph'
 import type { GraphEdge, RelationKind } from './dependencyGraph'
 
 export const S3_SOURCE = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a14'
@@ -116,6 +116,7 @@ export function useQuery<T>(path: string, load: (path: string, init: RequestInit
   return {
     data: current?.data, error: current?.path === path && current.revision === revision ? current.error : undefined,
     loading: Boolean(path && (!current || current.path !== path || current.revision !== revision)),
+    changingPage: Boolean(samePageQuery && current?.path !== path),
     refresh,
   }
 }
@@ -138,7 +139,7 @@ function Heading({ title, tail, action }: { title: string; tail: string; action?
     get [t("Персональные")]() { return t("Проверьте найденные персональные данные и ограничения хранения документов.") },
     get [t("Шаблоны")]() { return t("Настройте правила распознавания документов и сроки их хранения.") },
     get [t("Граф")]() { return t("Выберите документ, чтобы увидеть его связи и оценить последствия изменений.") },
-    get [t("Архив")]() { return t("Просматривайте архивные файлы и восстанавливайте их при необходимости.") },
+    get [t("Архив")]() { return t("Создавайте и просматривайте архивные копии документов, скачивайте их и управляйте хранением.") },
   }
   return <PageHeading title={<>{title} <span>{tail}</span></>} description={descriptions[title]} action={action} />
 }
@@ -154,8 +155,8 @@ export function Paging({ index, busy, hasNext, onBack, onNext, totalPages, onPag
   </div>
 }
 
-export function PagedContent({ children, header, ...paging }: Parameters<typeof Paging>[0] & { children: ReactNode; header?: ReactNode }) {
-  return <div className="paged-region"><div className="paged-toolbar">{header}<Paging {...paging} /></div><div className="paged-content" aria-busy={paging.busy} inert={paging.busy}>{children}</div><Paging {...paging} /></div>
+export function PagedContent({ children, header, showPagination = true, ...paging }: Parameters<typeof Paging>[0] & { children: ReactNode; header?: ReactNode; showPagination?: boolean }) {
+  return <div className="paged-region"><div className="paged-toolbar">{header}{showPagination && <Paging {...paging} />}</div><div className="paged-content" aria-busy={paging.busy} inert={paging.busy}>{children}</div>{showPagination && <Paging {...paging} />}</div>
 }
 
 export function ConnectionPicker({ items, value, onChange }: { items: Connection[]; value: string; onChange: (id: string) => void }) {
@@ -168,9 +169,9 @@ export function ConnectionPicker({ items, value, onChange }: { items: Connection
 }
 
 export function RunPicker({ implId, value, onChange, completedOnly = false, latestByDefault = false,
-  selectedLabel, onRefresh, formatError }: {
+  selectedLabel, onRefresh, formatError, inlineRefresh = true }: {
   implId: string; value: string; onChange: (id: string) => void; completedOnly?: boolean; latestByDefault?: boolean
-  selectedLabel?: string; onRefresh?: () => void; formatError?: (error: unknown) => unknown
+  selectedLabel?: string; onRefresh?: () => void; formatError?: (error: unknown) => unknown; inlineRefresh?: boolean
 }) {
   const changeRun = useRef(onChange)
   changeRun.current = onChange
@@ -187,20 +188,25 @@ export function RunPicker({ implId, value, onChange, completedOnly = false, late
   const [offset, setOffset] = useState(0)
   const history = useQuery<Page<RunEntry>>(implId ? url('/api/collect/' + encodeURIComponent(implId) + '/runs', { offset, limit: PAGE_SIZE }) : '')
   const entries = (history.data?.items ?? []).filter(run => !completedOnly || run.status === 'COMPLETED')
-  return <div className="results-run-picker">
+  const refreshButton = implId && <button type="button" className="text-action run-picker-refresh" aria-label={t('Обновить запуски')}
+    onClick={() => { history.refresh(); onRefresh?.() }}><RefreshCw size={14} /><span>{t('Обновить запуски')}</span></button>
+  return <div className={'results-run-picker' + (inlineRefresh ? ' inline-run-picker' : '')}>
 <PagedContent header={<span className="field-caption">{t("Сбор")}</span>} totalPages={history.data?.total != null ? Math.ceil(history.data.total / PAGE_SIZE) : undefined} index={offset / PAGE_SIZE} busy={history.loading} hasNext={history.data?.nextOffset != null}
       onBack={() => setOffset(offset - PAGE_SIZE)} onNext={() => setOffset(history.data?.nextOffset ?? offset)} onPage={page => setOffset(page * PAGE_SIZE)} >
+    <div className="run-picker-controls">
     <label className="results-field"><span className="sr-only">{t("Сбор")}</span><Select value={value} disabled={!implId} onChange={event => onChange(event.target.value)}>
         <option value="">{latestByDefault ? t("Последний завершённый сбор") : t("Выберите запуск")}</option>
         {value && !entries.some(run => run.requestId === value) && <option value={value}>{selectedLabel ?? value.slice(0, 8)}</option>}
         {entries.map(run => <option key={run.requestId} value={run.requestId}>{date(run.createdAt)} · {runLabels[run.status]} · {run.processed} {t(" файлов")}</option>)}
       </Select>
     </label>
+    {inlineRefresh && refreshButton}
+    </div>
     {latestError != null && <Status loading={false} error={latestError} />}
     <Status {...history} error={formatError ? formatError(history.error) : history.error}
       empty={implId && history.data && !entries.length ? t("На этой странице нет подходящих запусков.") : undefined} />
     </PagedContent>
-    {implId && <button type="button" className="text-action" onClick={() => { history.refresh(); onRefresh?.() }}><RefreshCw size={14} /> {t(" Обновить запуски")}</button>}
+    {!inlineRefresh && refreshButton}
   </div>
 }
 
@@ -270,7 +276,7 @@ function PiiFindings({ runId, onGraph }: { runId: string; onGraph: (path: string
     </label>} totalPages={page.data?.total != null ? Math.ceil(page.data.total / pageSize) : undefined} index={offset / pageSize} busy={page.loading} hasNext={page.data?.nextOffset != null}
       onBack={() => setOffset(Math.max(0, offset - pageSize))} onNext={() => setOffset(page.data?.nextOffset ?? offset)} onPage={page => setOffset(page * pageSize)} >
     <div className="pii-file-list">{page.data?.items.map(file => <details className="pii-file file-list-row" key={file.path}>
-      <summary><File size={18} /><span><strong>{file.path.slice(file.path.lastIndexOf('/') + 1)}</strong><small title={file.path}>{file.path}</small></span><span className="result-badge">{piiFilters[file.status]}</span><ArrowRight size={16} className="file-list-chevron" /></summary><div className="file-list-details">
+      <summary><File size={18} /><span><strong>{file.path.slice(file.path.lastIndexOf('/') + 1)}</strong><small title={file.path}>{file.path}</small></span><span className="result-badge">{piiFilters[file.status]}</span><ChevronRight size={16} className="file-list-chevron" /></summary><div className="file-list-details">
       <p className="pii-policy">{policyLabels[file.retentionStatus] ?? t("Срок хранения требует проверки")}</p>
       <p>{file.categories.length > 0 ? file.categories.map(category =>
         ({ get EMAIL() { return t("Электронная почта") }, get PHONE_RU() { return t("Телефон") }, get PASSPORT_RU() { return t("Паспорт") }, get INN_12() { return t("ИНН") }, get SNILS() { return t("СНИЛС") } }[category] ?? category)).join(', ') : t("Категории персональных данных не обнаружены")}</p>
@@ -378,11 +384,11 @@ function TemplateEditor() {
           <label className="results-field" key={key}>{title}<input maxLength={512} value={draft[key]} onChange={event => setDraft({ ...draft, [key]: event.target.value })} /></label>)}
       </div>
       <p className="page-lead">{t("Заполните хотя бы одно условие. Все заполненные условия должны совпасть. После изменения условия по содержимому запустите сбор заново.")}</p>
-      <div className="results-toolbar">
-        <button className="button button-dark" disabled={busy || ![draft.pathContains, draft.nameContains, draft.contentContains].some(value => value.trim())}>{t("Сохранить шаблон")}</button>
-        <button className="button button-light" type="button" disabled={busy} onClick={() => void closeEditor()}>{t("Отмена")}</button>
-      </div>
       <Status loading={false} error={error} />
+      <div className="dialog-actions">
+        <button className="button button-light" type="button" disabled={busy} onClick={() => void closeEditor()}>{t("Отмена")}</button>
+        <button className="button button-dark" disabled={busy || ![draft.pathContains, draft.nameContains, draft.contentContains].some(value => value.trim())}>{t("Сохранить шаблон")}</button>
+      </div>
     </form></dialog>}
     {!draft && <Status loading={false} error={error} />}
   </section></>
@@ -410,7 +416,7 @@ export function DocumentBrowser({ implId, runId, onGraph }: {
       onBack={() => setOffset(Math.max(0, offset - PAGE_SIZE))} onNext={() => setOffset(data.data?.nextOffset ?? offset)} onPage={page => setOffset(page * PAGE_SIZE)} >
     <div className="result-list">{data.data?.items.map(item => <details className="result-row file-list-row" key={item.path}>
       <summary><File size={18} /><span><strong>{item.path.slice(item.path.lastIndexOf('/') + 1)}</strong><small>{item.path}</small></span>
-        <span className={'result-badge' + (item.deleteBlocked ? ' attention' : '')}>{item.needsScan ? t("Требуется новый сбор") : item.deleteBlocked ? t("Удаление заблокировано") : item.templates.length ? t("Срок хранения истёк") : t("Без шаблона")}</span><ArrowRight size={16} className="file-list-chevron" />
+        <span className={'result-badge' + (item.deleteBlocked ? ' attention' : '')}>{item.needsScan ? t("Требуется новый сбор") : item.deleteBlocked ? t("Удаление заблокировано") : item.templates.length ? t("Срок хранения истёк") : t("Без шаблона")}</span><ChevronRight size={16} className="file-list-chevron" />
       </summary><div className="file-list-details">
       {item.templates.map(template => <p key={template.id}>{template.name} · {template.retainUntil ? (t("хранить до ") + (date(template.retainUntil))) : t("дата изменения неизвестна")}</p>)}
       <div className="result-actions"><button className="button button-light" onClick={() => setInspected(item.path)}>{t("Подробнее")}</button>
@@ -418,126 +424,6 @@ export function DocumentBrowser({ implId, runId, onGraph }: {
     </details>)}</div>
     </PagedContent>
     {inspected && <DocumentInfoDialog implId={implId} runId={runId} path={inspected} onClose={() => setInspected('')} onGraph={onGraph} />}
-  </section>
-}
-
-function FileDetails({ focus }: { focus: DocumentItem }) {
-  const facts = focus.facts
-  const aging = focus.aging
-  const fileName = focus.path.slice(focus.path.lastIndexOf('/') + 1)
-  const extension = facts?.extension ? facts.extension.toUpperCase() : null
-  const bytes = facts?.sizeBytes
-  const sizeLabel = bytes == null ? t('Нет данных от источника') : new Intl.NumberFormat(locale()).format(bytes) + ' ' + t('Б')
-  const ageLabels: Record<string, string> = {
-    ACTIVE: t('Активен'), COOLING: t('Остывает'), OBSOLETE: t('Устарел'), INSUFFICIENT_DATA: t('Недостаточно данных'),
-  }
-  const qualityLabels: Record<string, string> = {
-    VERIFIED: t('подтверждён'), INCOMPLETE: t('неполон'), INVALID: t('недостоверен'), NOT_PROVIDED: t('не предоставлен'),
-    SYNTHETIC: t('синтетический, проверен для демонстрационного сценария'),
-  }
-  const confidenceLabels: Record<string, string> = {
-    CONFIRMED: t('подтверждён'), INFERRED: t('выведен из данных'), MISSING: t('отсутствует'),
-    INCOMPLETE: t('неполон'), INVALID: t('некорректен'), CONFLICTING: t('противоречив'),
-  }
-  const limitationLabels: Record<string, string> = {
-    OWNER_ACTIVITY_UNKNOWN: t('нет данных об активности владельца'),
-    MODIFICATION_TIME_UNKNOWN: t('источник не предоставил дату изменения'),
-    FILE_SIZE_UNKNOWN: t('источник не предоставил размер файла'),
-    AUDIT_LOG_NOT_PROVIDED: t('журнал обращений не предоставлен'),
-    AUDIT_QUALITY_SYNTHETIC: t('оценка относится к демонстрационному сценарию'),
-    AUDIT_QUALITY_NOT_PROVIDED: t('качество журнала не определено'),
-    AUDIT_COVERAGE_NOT_DECLARED: t('период покрытия журнала не указан'),
-    AUDIT_LOG_UNAVAILABLE: t('журнал обращений недоступен'),
-    AUDIT_EVENTS_INVALID: t('журнал содержит некорректные события'),
-    AUDIT_QUALITY_INCOMPLETE: t('журнал обращений неполон'),
-    AUDIT_QUALITY_INVALID: t('журнал обращений содержит некорректные события'),
-    AUDIT_COVERAGE_INVALID: t('период покрытия аудита некорректен'),
-    AUDIT_COVERAGE_STALE: t('период покрытия аудита устарел'),
-    AUDIT_READ_COUNT_MISSING: t('в аудите отсутствует счётчик чтений'),
-    AUDIT_READ_OUTSIDE_COVERAGE: t('время чтения выходит за период аудита'),
-    AUDIT_READ_STATISTICS_INCONSISTENT: t('счётчик чтений не согласуется с последним чтением'),
-  }
-  const usageLabel = aging ? usageLabels[aging.usageReason] ?? t('Основание оценки не определено') : t('Оценка недоступна')
-  const preferred = focus.preferredPath ?? aging?.preferredPath ?? null
-  return <section className="graph-file-details" aria-label={t('Подробности выбранного файла')}>
-    <div className="graph-detail-section">
-      <h3>{t('Основная информация')}</h3>
-      <dl className="result-details">
-        <div><dt>{t('Файл')}</dt><dd>{fileName}</dd></div>
-        <div><dt>{t('Расположение')}</dt><dd>{focus.path}</dd></div>
-        <div><dt>{t('Формат')}</dt><dd>{extension ?? t('Нет данных от источника')}</dd></div>
-        <div><dt>{t('Размер')}</dt><dd>{sizeLabel}</dd></div>
-        <div><dt>{t('Создан')}</dt><dd>{facts?.creationTime ? date(facts.creationTime) : t('Нет данных от источника')}</dd></div>
-        <div><dt>{t('Изменён')}</dt><dd>{facts?.modificationTime ? date(facts.modificationTime) : t('Нет данных от источника')}</dd></div>
-        <div><dt>{t('Владелец')}</dt><dd>{facts?.owner?.displayName || facts?.owner?.id || t('Нет данных от источника')}</dd></div>
-        <div><dt>{t('Последний доступ')}</dt><dd>{facts?.lastAccessTime
-          ? `${date(facts.lastAccessTime)} · ${t('метаданные источника, не журнал обращений')}`
-          : t('Нет данных от источника')}</dd></div>
-      </dl>
-      <details className="graph-technical-details"><summary>{t('Права доступа и технические данные')}</summary>
-        {facts?.sha256 && <p>SHA‑256: <code>{facts.sha256}</code></p>}
-        {facts?.simhash && <p>SimHash: <code>{facts.simhash}</code> · {t('в графе не используется для оценки процента сходства')}.</p>}
-        {facts?.accessRights == null
-          ? <p>{t('Права доступа не предоставлены источником.')}</p>
-          : facts.accessRights.length === 0 ? <p>{t('Источник вернул пустой список прав.')}</p>
-            : <ul>{facts.accessRights.map((grant, index) => <li key={`${grant.principal}-${index}`}>
-              {[grant.type, grant.principal, grant.permission].filter(Boolean).join(' · ') || t('Право без описания')}
-            </li>)}</ul>}
-      </details>
-    </div>
-    <div className="graph-detail-section">
-      <h3>{t('Оценка состояния')}</h3>
-      {aging ? <>
-        <p><span className="result-badge">{ageLabels[aging.status] ?? aging.status}</span>
-          {' · '}{t('Скор старения S')}: {aging.s == null ? t('не рассчитан') : aging.s.toLocaleString(locale(), { maximumFractionDigits: 1 })}
-        </p>
-        <p className="recommendation-muted">{usageLabel}. {t('Качество аудита')}: {qualityLabels[aging.evidence?.auditQuality ?? facts?.accessStatistics?.quality ?? 'NOT_PROVIDED'] ?? t('не определено')}.
-          {!aging.evidence?.usageKnown && ' ' + t('U и S не рассчитаны, потому что данных недостаточно.')}
-          {aging.evidence?.usageKnown && !aging.evidence.rotEvidenceComplete && ' ' + t('ROT B рассчитан по подтверждённым сигналам; часть исходных признаков отсутствует.')}</p>
-        <dl className="result-details">
-          <div><dt>{t('Использование U')}</dt><dd>{aging.u == null ? t('Нет данных') : aging.u.toLocaleString(locale(), { maximumFractionDigits: 2 })}</dd></div>
-          <div><dt>{t('ROT B')}</dt><dd>{aging.b.toLocaleString(locale(), { maximumFractionDigits: 2 })}{aging.evidence && !aging.evidence.rotEvidenceComplete ? ' · ' + t('по доступным признакам') : ''}</dd></div>
-        {facts?.accessStatistics?.successfulReads != null && <div><dt>{t('Чтения по журналу')}</dt><dd>
-            {new Intl.NumberFormat('ru').format(facts.accessStatistics.successfulReads)}
-            {facts.accessStatistics.coverageStart && facts.accessStatistics.coverageEnd
-              ? ` · ${date(facts.accessStatistics.coverageStart)} — ${date(facts.accessStatistics.coverageEnd)}` : ' · ' + t('покрытие не указано')}
-            {facts.accessStatistics.quality ? ` · ${t('аудит')} ${qualityLabels[facts.accessStatistics.quality] ?? facts.accessStatistics.quality}` : ''}
-          </dd></div>}
-        </dl>
-        {aging.signals.length > 0 && <ul className="result-signals" aria-label={t('Признаки оценки')}>
-          {aging.signals.map(signal => <li key={signal.rule}>{signalLabels[signal.rule] ?? signal.rule} · {t('вес')} {signal.weight}</li>)}
-        </ul>}
-        {aging.evidence && <p className="recommendation-muted">
-          {t('Статус рассчитан Core по S и порогам: охлаждение от')} {aging.evidence.coolingThreshold}, {t('устаревание от')} {aging.evidence.obsoleteThreshold}.
-        </p>}
-        {aging.evidence?.limitations.length ? <p className="recommendation-muted">
-          {t('Ограничения')}: {aging.evidence.limitations.map(item => limitationLabels[item] ?? item).join('; ')}
-        </p> : null}
-        {aging.evidence?.trace && <details className="graph-technical-details">
-          <summary>{t('Трассировка расчёта')} · {t('схема')} {aging.evidence.trace.schemaVersion}</summary>
-          {aging.evidence.trace.metrics.map(metric => <section key={`${metric.metric}-${metric.formulaVersion}`}>
-            <h4>{metric.metric} · {metric.formulaVersion}</h4>
-            <p>{metric.classification}{metric.result == null ? ' · ' + t('результат не рассчитан') : ` · ${t('результат')} ${metric.result}`}</p>
-            {metric.inputs.length > 0 && <ul>{metric.inputs.map(fact => <li key={fact.id}>
-              {fact.id}: {fact.value ?? t('нет значения')} · {fact.source} · {confidenceLabels[fact.confidence] ?? fact.confidence}
-              {fact.reason ? ` · ${fact.reason}` : ''}
-            </li>)}</ul>}
-            {metric.rules.length > 0 && <ul>{metric.rules.map(rule => <li key={rule.ruleId}>
-              {rule.ruleId}: {rule.evaluated === false ? t('не оценено') : rule.applied ? t('применено') : t('не применено')} · {t('коэффициент')} {rule.coefficient} · {rule.explanation}
-            </li>)}</ul>}
-            {metric.intermediateValues.length > 0 && <p className="recommendation-muted">
-              {t('Промежуточные значения')}: {metric.intermediateValues.join(' → ')}
-            </p>}
-            {metric.limitations.length > 0 && <p className="recommendation-muted">
-              {t('Ограничения расчёта')}: {metric.limitations.map(item => limitationLabels[item] ?? item).join('; ')}
-            </p>}
-          </section>)}
-        </details>}
-      </> : <p>{t('Оценка старения недоступна для выбранного результата.')}</p>}
-      {preferred && <p className="graph-preferred-note">
-        {t('Предпочтительный файл в группе точных копий')}: <code>{preferred}</code>. {t('Он выбран по более поздней дате изменения; при равенстве — по пути.')}
-      </p>}
-    </div>
   </section>
 }
 
@@ -555,8 +441,8 @@ function DependencyGraphBrowser({ implId, runId, target }: { implId: string; run
   const graphPanel = useRef<HTMLElement>(null)
   const error = graph.error instanceof ApiError && runUnavailableMessage(graph.error.status)
     ? new Error(t(runUnavailableMessage(graph.error.status)!)) : graph.error
-  const coverageMessage = graph.data ? graphCoverageMessage(nodes.length, graph.data.complete) : null
   const matchingNodes = nodes.filter(item => !search.trim() || item.path.toLocaleLowerCase(locale()).includes(search.trim().toLocaleLowerCase(locale())))
+  const listVisible = browse || search.trim().length > 0
   const pageSize = 15
   const visibleNodes = matchingNodes.slice(offset, offset + pageSize)
 
@@ -582,12 +468,12 @@ function DependencyGraphBrowser({ implId, runId, target }: { implId: string; run
       <div className="panel-header"><h2>{t('Выберите документ')}</h2>
         <button type="button" className={'button ' + (browse ? 'button-dark' : 'button-light')} aria-pressed={browse}
           onClick={() => { setBrowse(value => !value); setOffset(0) }}>{browse ? t('Скрыть список') : t('Все файлы')}</button></div>
-      <PagedContent header={<label className="results-field">{t('Имя файла или часть пути')}
-        <input type="search" placeholder={t('Начните вводить имя документа')} value={search} onChange={event => setSearch(event.target.value)} />
+      <PagedContent showPagination={listVisible} header={<label className="results-field">{t('Имя файла или часть пути')}
+        <input type="search" placeholder={t('Начните вводить имя документа')} value={search} onChange={event => { setSearch(event.target.value); setBrowse(false) }} />
       </label>} totalPages={Math.ceil(matchingNodes.length / pageSize)} index={offset / pageSize} busy={graph.loading}
         hasNext={offset + pageSize < matchingNodes.length} onBack={() => setOffset(Math.max(0, offset - pageSize))}
         onNext={() => setOffset(offset + pageSize)} onPage={page => setOffset(page * pageSize)}>
-        {(browse || search.trim().length > 0) && <>
+        {listVisible && <>
           <Status {...graph} error={error} empty={matchingNodes.length === 0 ? t('Документы не найдены. Попробуйте другую часть имени или пути.') : undefined} />
           <div className="document-search-results">{visibleNodes.map(item =>
             <button className="document-search-option" key={item.path} type="button" onClick={() => open(item.path)}>
@@ -595,19 +481,14 @@ function DependencyGraphBrowser({ implId, runId, target }: { implId: string; run
             </button>)}</div>
         </>}
       </PagedContent>
-      {!search.trim() && !browse && <p className="empty-note">{t('Найдите документ по имени или откройте список всех файлов.')}</p>}
-      {coverageMessage && <p className="graph-snapshot" role="status">{t(coverageMessage)}</p>}
+      {!listVisible && <Status {...graph} error={error} />}
     </section>
     {selectedPath && <section ref={graphPanel} className="panel results-panel graph-result-panel">
       <div className="panel-header"><h2 tabIndex={-1}>{t('Связи выбранного документа')}</h2>
         <button type="button" className="button button-light" onClick={() => setSelectedPath('')}>{t('Снять выбор')}</button></div>
       <Status {...graph} error={error} empty={graph.data && !focus ? t('Документ не найден в выбранном сборе.') : undefined} />
       {focus && graph.data && <>
-        <FileDetails focus={focus} />
-        {!graph.data.complete && <p className="empty-note">{t('Сведения о графе неполные. Показаны связи, доступные в сохранённых данных сбора.')}</p>}
         <ReferenceGraph focus={focus} edges={graph.data.edges} onOpen={open} />
-        {!focus.needsScan && !focus.templates.some(template => template.active) &&
-          <ArchiveButton key={focus.path} implId={implId} path={focus.path} />}
       </>}
     </section>}
   </>
@@ -670,17 +551,20 @@ function ReferenceGraph({ focus, edges, onOpen }: { focus: DocumentItem; edges: 
       <PagedContent totalPages={relatedPageCount} busy={false} index={relatedStart / limit} hasNext={relatedStart + limit < related.length}
         onBack={() => setRelatedOffset(Math.max(0, relatedStart - limit))} onNext={() => setRelatedOffset(relatedStart + limit)}
         onPage={page => setRelatedOffset(page * limit)}>
-        {visibleRelated.map(edge => {
+        <div className="related-document-list">{visibleRelated.map(edge => {
           const neighbor = edge.fromPath === path ? edge.toPath : edge.fromPath
           return <article className="related-document" key={`${edge.kind}-${edge.fromPath}-${edge.toPath}`}>
-            <File size={15} /><span><strong>{filename(neighbor)}</strong><small>{neighbor}</small>
+            <button type="button" className="file-list-main related-document-open" onClick={() => onOpen(neighbor)}>
+              <File size={18} /><span><strong>{filename(neighbor)}</strong><small>{neighbor}</small>
               <span className="result-badge">{t(relationLabel(edge.kind as RelationKind, edge.sharedFragments))}</span>
-              <small>{edge.basis}</small><small>{t('Алгоритм')}: {edge.algorithm}</small>
+            </span><ArrowRight size={16} /></button>
+            <details className="related-document-evidence"><summary>{t('Основание связи')}</summary>
+              <p>{edge.basis}</p><p>{t('Алгоритм')}: {edge.algorithm}</p>
               {edge.evidence.map((proof, index) => <small key={`${proof.kind}-${index}`}>{t(referenceProofLabel(proof.kind))}: <code>{proof.value}</code></small>)}
               {edge.kind === 'IDENTICAL_CONTENT' && <small>{t('Связь не означает, что файл нужно удалять.')}</small>}
-            </span><button type="button" className="button button-light" onClick={() => onOpen(neighbor)}>{t('Открыть')}</button>
+            </details>
           </article>
-        })}
+        })}</div>
       </PagedContent>
     </section>
   </figure>
@@ -706,8 +590,8 @@ function parseLocation(path: string): Location | null {
 
 const filesystemArchivePath = (implId: string) => '/api/documents/' + encodeURIComponent(implId) + '/archive'
 
-export function ArchiveButton({ implId, path, label = t("Создать архивную копию"), onArchived, formatError }: {
-  implId: string; path: string; label?: string; onArchived?: () => void; formatError?: (error: unknown) => unknown
+export function ArchiveButton({ implId, path, label = t("Создать архивную копию"), primary = false, onArchived, onBusyChange, formatError }: {
+  implId: string; path: string; label?: string; primary?: boolean; onArchived?: () => void; onBusyChange?: (busy: boolean) => void; formatError?: (error: unknown) => unknown
 }) {
   const notify = useNotify()
   const confirm = useConfirm()
@@ -716,6 +600,7 @@ export function ArchiveButton({ implId, path, label = t("Создать архи
   const [done, setDone] = useState(false)
   async function archiveFile() {
     setBusy(true)
+    onBusyChange?.(true)
     setError(undefined)
     try {
       if (path.startsWith('file:///')) {
@@ -738,41 +623,60 @@ export function ArchiveButton({ implId, path, label = t("Создать архи
         onArchived?.()
       }
     } catch (failure) { setError(failure) }
-    finally { setBusy(false) }
+    finally { setBusy(false); onBusyChange?.(false) }
   }
-  return <div><button type="button" className="button button-light" disabled={busy || done} onClick={() => void archiveFile()}>
+  return <div><button type="button" className={'button ' + (primary ? 'button-dark' : 'button-light')} disabled={busy || done} onClick={() => void archiveFile()}>
     <Archive size={14} /> {done ? t("Копия в архиве") : busy ? t("Обработка…") : label}
   </button><Status loading={false} error={formatError ? formatError(error) : error} /></div>
 }
 
-export function ArchivePage({ items, implId, onImpl, onGraph }: { items: Connection[]; implId: string; onImpl: (id: string) => void; onGraph: () => void }) {
+export function ArchivePage({ items, implId, onImpl }: { items: Connection[]; implId: string; onImpl: (id: string) => void }) {
+  const [creating, setCreating] = useState(false)
+  const [revision, setRevision] = useState(0)
   const source = items.find(item => item.id === implId)?.sourceId
-  return <><Heading title={t("Архив")} tail={t("файлов")} />
+  return <><Heading title={t("Архив")} tail={t("файлов")} action={<button className="button button-dark" disabled={!source || !supportsCollection(source)} onClick={() => setCreating(true)}><Plus size={16} />{t('Создать архивную копию')}</button>} />
     <section className="panel results-panel"><ConnectionPicker items={items} value={implId} onChange={onImpl} /></section>
     {!implId && <section className="panel results-panel"><p className="empty-note">{t("Выберите источник, чтобы посмотреть его архивные копии.")}</p></section>}
-    {source === S3_SOURCE && <ArchiveEntries key={implId} implId={implId} />}
-    {source === FILE_STORAGE_SOURCE && <FilesystemArchiveEntries key={implId} implId={implId} onGraph={onGraph} />}
+    {source === S3_SOURCE && <ArchiveEntries key={implId + revision} implId={implId} />}
+    {source === FILE_STORAGE_SOURCE && <FilesystemArchiveEntries key={implId + revision} implId={implId} />}
+    {creating && implId && <ArchiveCreateDialog key={implId} implId={implId} onClose={() => setCreating(false)} onArchived={() => { setCreating(false); setRevision(value => value + 1) }} />}
   </>
 }
 
 type FilesystemCopy = { id: string; path: string; sizeBytes: number; createdAt: string }
 
-function FilesystemArchiveEntries({ implId, onGraph }: { implId: string; onGraph: () => void }) {
+function FilesystemArchiveEntries({ implId }: { implId: string }) {
+  const confirm = useConfirm()
+  const notify = useNotify()
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState<unknown>()
   const [offset, setOffset] = useState(0)
   const base = filesystemArchivePath(implId)
   const [inspected, setInspected] = useState<FilesystemCopy | null>(null)
   const entries = useQuery<Page<FilesystemCopy>>(url(base, { offset, limit: PAGE_SIZE }))
+  async function remove(item: FilesystemCopy) {
+    if (busy) return
+    setBusy(item.id); setError(undefined)
+    try {
+      if (!await confirm(t('Удалить только архивную копию? Исходный документ останется без изменений. Восстановить копию после удаления нельзя.') + '\n' + item.path, t('Удалить'))) return
+      await requestVoid(base + '/' + encodeURIComponent(item.id), { method: 'DELETE' })
+      notify(t('Архивная копия удалена. Исходный документ сохранён.'))
+      if (entries.data?.items.length === 1 && offset > 0) setOffset(offset - PAGE_SIZE)
+      else entries.refresh()
+    } catch (failure) { setError(failure) }
+    finally { setBusy('') }
+  }
   return <section className="panel results-panel">
 
-    <Status {...entries} empty={entries.data?.items.length === 0 ? t("Архивных копий пока нет.") : undefined} />
-<PagedContent header={<div className="panel-header"><h2>{t("Архивные копии")}</h2>
-      <button className="button button-light" type="button" onClick={onGraph}>{t("Выбрать документ ")}<ArrowRight size={14} /></button>
-    </div>} totalPages={entries.data?.total != null ? Math.ceil(entries.data.total / PAGE_SIZE) : undefined} index={offset / PAGE_SIZE} busy={entries.loading} hasNext={entries.data?.nextOffset != null}
+<PagedContent header={<h2>{t("Архивные копии")}</h2>} showPagination={Boolean(entries.data?.items.length)} totalPages={entries.data?.total != null ? Math.ceil(entries.data.total / PAGE_SIZE) : undefined} index={offset / PAGE_SIZE} busy={entries.loading} hasNext={entries.data?.nextOffset != null}
       onBack={() => setOffset(offset - PAGE_SIZE)} onNext={() => setOffset(entries.data?.nextOffset ?? offset)} onPage={page => setOffset(page * PAGE_SIZE)} >
-    <div className="result-list">{entries.data?.items.map(item => <div className="archive-list-row" key={item.id}><File size={18} />
-      <span><strong>{item.path.slice(item.path.lastIndexOf('/') + 1)}</strong><small>{item.path} · {date(item.createdAt)} · {size(item.sizeBytes)}</small></span>
-      <button className="button button-light" onClick={() => setInspected(item)}>{t("Подробнее")}</button><a className="button button-light" href={base + '/' + encodeURIComponent(item.id) + '/download'}>{t("Скачать")}</a>
-    </div>)}</div>
+    <Status {...entries} empty={entries.data?.items.length === 0 ? t("Архивных копий пока нет.") : undefined} />
+    <Status loading={false} error={error} />
+    <div className="result-list">{entries.data?.items.map(item => <details className="result-row file-list-row" key={item.id}><summary><File size={18} />
+      <span><strong>{item.path.slice(item.path.lastIndexOf('/') + 1)}</strong><small>{item.path} · {date(item.createdAt)} · {size(item.sizeBytes)}</small></span><ChevronRight size={16} className="file-list-chevron" /></summary>
+      <div className="file-list-details"><dl className="result-details"><div><dt>{t("Создан")}</dt><dd>{date(item.createdAt)}</dd></div><div><dt>{t("Размер")}</dt><dd>{size(item.sizeBytes)}</dd></div><div><dt>ID</dt><dd>{item.id}</dd></div></dl>
+      <div className="result-actions archive-row-actions"><button className="button button-light" onClick={() => setInspected(item)}>{t("Подробнее")}</button><a className="button button-light" href={base + '/' + encodeURIComponent(item.id) + '/download'}>{t("Скачать")}</a><button className="button button-light" disabled={Boolean(busy) || entries.loading} onClick={() => void remove(item)}><Trash2 size={14}/>{busy === item.id ? t('Обработка…') : t('Удалить копию')}</button></div>
+    </div></details>)}</div>
     </PagedContent>
     {inspected && <DocumentInfoDialog implId={implId} path={inspected.path} archive={inspected} onClose={() => setInspected(null)} />}
   </section>
@@ -789,6 +693,18 @@ function ArchiveEntries({ implId }: { implId: string }) {
   const [notice, setNotice] = useState('')
   const base = implPath(implId) + '/archive'
   const entries = useQuery<Page<ArchiveEntry>>(url(base, { state, offset, limit: PAGE_SIZE }))
+  async function removeCopy(item: ArchiveEntry) {
+    if (busy) return
+    setBusy(item.id); setError(undefined); setNotice('')
+    try {
+      if (!await confirm(t('Удалить только архивную копию? Исходный документ останется без изменений. Восстановить копию после удаления нельзя.') + '\n' + location(item.details.source), t('Удалить'))) return
+      await requestVoid(base + '/' + encodeURIComponent(item.id) + '/copy', { method: 'DELETE' })
+      notify(t('Архивная копия удалена. Исходный документ сохранён.'))
+      if (entries.data?.items.length === 1 && offset > 0) setOffset(offset - PAGE_SIZE)
+      else entries.refresh()
+    } catch (failure) { setError(failure) }
+    finally { setBusy('') }
+  }
   async function change(item: ArchiveEntry, action: 'restore' | 'undo-restore' | 'delete', cascade = false) {
     setBusy(item.id); setError(undefined); setNotice('')
     try {
@@ -810,24 +726,27 @@ function ArchiveEntries({ implId }: { implId: string }) {
     finally { setBusy('') }
   }
   return <section className="panel results-panel">
-
-    <Status {...entries} empty={entries.data?.items.length === 0 ? t("В этом состоянии файлов нет.") : undefined} />
-    <Status loading={false} error={error} />
-    {notice && <p className="action-feedback success-feedback" role="status">{notice}</p>}
+    <div className="panel-header"><h2>{t('Архивные копии')}</h2></div>
 <PagedContent header={<label className="results-field">{t("Состояние ")}<Select value={state} onChange={event => { setState(event.target.value); setOffset(0); setNotice(''); setError(undefined) }}>
         {Object.entries(archiveLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </Select>
-    </label>} totalPages={entries.data?.total != null ? Math.ceil(entries.data.total / PAGE_SIZE) : undefined} index={offset / PAGE_SIZE} busy={entries.loading} hasNext={entries.data?.nextOffset != null}
+    </label>} showPagination={Boolean(entries.data?.items.length)} totalPages={entries.data?.total != null ? Math.ceil(entries.data.total / PAGE_SIZE) : undefined} index={offset / PAGE_SIZE} busy={entries.loading} hasNext={entries.data?.nextOffset != null}
       onBack={() => setOffset(offset - PAGE_SIZE)} onNext={() => setOffset(entries.data?.nextOffset ?? offset)} onPage={page => setOffset(page * PAGE_SIZE)} >
+    <Status {...entries} empty={entries.data?.items.length === 0 ? t("В этом состоянии файлов нет.") : undefined} />
+    <Status loading={false} error={error} />
+    {notice && <p className="action-feedback success-feedback" role="status">{notice}</p>}
     <div className="result-list">{entries.data?.items.map(item => <details className="result-row file-list-row" key={item.id}>
-      <summary><File size={18} /><span><strong>{item.details.source.key.slice(item.details.source.key.lastIndexOf('/') + 1) || location(item.details.source)}</strong><small>{location(item.details.source)} · {date(item.createdAt)} · {size(item.details.sizeBytes)}</small></span><ArrowRight size={16} className="file-list-chevron" /></summary>
+      <summary><File size={18} /><span><strong>{item.details.source.key.slice(item.details.source.key.lastIndexOf('/') + 1) || location(item.details.source)}</strong><small>{location(item.details.source)} · {date(item.createdAt)} · {size(item.details.sizeBytes)}</small></span><ChevronRight size={16} className="file-list-chevron" /></summary>
       <dl className="result-details"><div><dt>{t("Архивная копия")}</dt><dd>{location(item.details.destination)}</dd></div></dl>
       <div className="result-actions"><button className="button button-light" onClick={() => setInspected(item)}>{t("Подробнее")}</button>
         {item.state === 'ARCHIVED' && <ArchiveAction disabled={Boolean(busy)} onClick={() => void change(item, 'restore')}>{t("Восстановить")}</ArchiveAction>}
         {item.state === 'RESTORED' && <ArchiveAction disabled={Boolean(busy)} onClick={() => void change(item, 'undo-restore')}>{t("Отменить восстановление")}</ArchiveAction>}
         {['ARCHIVED', 'RESTORED'].includes(item.state) && <>
-          <ArchiveAction disabled={Boolean(busy)} onClick={() => void change(item, 'delete')}>{t("Удалить только этот файл")}</ArchiveAction>
-          <ArchiveAction disabled={Boolean(busy)} onClick={() => void change(item, 'delete', true)}>{t("Удалить каскадно")}</ArchiveAction>
+          <ArchiveAction disabled={Boolean(busy)} onClick={() => void removeCopy(item)}><Trash2 size={14}/>{t('Удалить копию')}</ArchiveAction>
+          <details className="archive-danger-actions"><summary>{t('Удаление исходных документов')}</summary><div className="archive-row-actions">
+            <ArchiveAction disabled={Boolean(busy)} onClick={() => void change(item, 'delete')}>{t('Удалить документ и копию')}</ArchiveAction>
+            <ArchiveAction disabled={Boolean(busy)} onClick={() => void change(item, 'delete', true)}>{t("Удалить каскадно")}</ArchiveAction>
+          </div></details>
         </>}
       </div>
     </details>)}</div>

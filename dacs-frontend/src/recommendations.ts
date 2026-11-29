@@ -200,7 +200,7 @@ export function displayError(error: unknown, fallback = t("Сервис реко
     if (error.kind === 'network') return new ApiError(t("Не удалось связаться с DACS. Проверьте соединение и повторите запрос."), 'network')
     if (error.status === 403) return new Error(t("У вас нет доступа к выбранному сбору или действию."))
     if (error.status === 404) return new Error(t("Запись больше недоступна. Обновите список или выберите другой сбор."))
-    if (error.status === 409) return new Error(changedMessage())
+    if (error.status === 409) return new Error(error.message || changedMessage())
   }
   return new Error(fallback)
 }

@@ -136,6 +136,13 @@ public class DocumentsController {
         });
     }
 
+    @DeleteMapping("/{impl}/archive/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public Mono<Void> deleteArchive(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID impl,
+                                    @PathVariable UUID id) {
+        return filesystemArchive.delete(owner(jwt), impl, id);
+    }
+
     public record ArchiveRequest(String path) {}
 
     private static UUID owner(Jwt jwt) {

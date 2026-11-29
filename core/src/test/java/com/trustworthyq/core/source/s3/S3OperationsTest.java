@@ -127,6 +127,42 @@ class S3OperationsTest {
     }
 
 
+    @Test
+    void removingOnlyArchiveCopyNeverReadsOrDeletesOriginalAndAllowsRetry() {
+        var source = new ObjectLocation("documents", "reports/file.txt");
+        var preview = operations.archivePreview(owner, implId, source).block();
+        var archived = operations.archive(owner, implId, new ArchiveConfirmation(true, preview)).block().details();
+        requests.clear();
+        eTag.set("\"original-changed-since-copy\"");
+
+        operations.deleteCopy(owner, implId, archived).block();
+        operations.deleteCopy(owner, implId, archived).block();
+
+        assertThat(eTag.get()).isEqualTo("\"original-changed-since-copy\"");
+        assertThat(archiveETag.get()).isNull();
+        assertThat(requests).allMatch(value -> value.contains("/archive/"));
+        assertThat(requests.stream().filter(value -> value.startsWith("DELETE")).toList())
+                .containsExactly("DELETE /archive/" + archived.destination().key() + " match=\"copied\"");
+    }
+
+    @Test
+    void removingOnlyArchiveCopyRejectsChangedCopyAndPropagatesStorageFailure() {
+        var source = new ObjectLocation("documents", "reports/file.txt");
+        var preview = operations.archivePreview(owner, implId, source).block();
+        var archived = operations.archive(owner, implId, new ArchiveConfirmation(true, preview)).block().details();
+        requests.clear();
+        archiveETag.set("\"replacement\"");
+        assertThatThrownBy(() -> operations.deleteCopy(owner, implId, archived).block())
+                .isInstanceOf(ResponseStatusException.class).hasMessageContaining("409");
+        assertThat(requests).noneMatch(value -> value.startsWith("DELETE"));
+        archiveETag.set("\"copied\"");
+        rejectArchiveDelete.set(true);
+        assertThatThrownBy(() -> operations.deleteCopy(owner, implId, archived).block())
+                .isInstanceOf(ResponseStatusException.class).hasMessageContaining("403");
+        assertThat(archiveETag.get()).isEqualTo("\"copied\"");
+        assertThat(eTag.get()).isEqualTo("\"original\"");
+    }
+
     private void respond(HttpExchange exchange) throws IOException {
         try (exchange) {
             String method = exchange.getRequestMethod();

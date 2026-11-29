@@ -527,7 +527,7 @@ class ResearchSkillWorkflowTest {
     private OllamaChatServiceImpl service() {
         var builder = mock(ChatClient.Builder.class);
         when(builder.build()).thenReturn(client);
-        return new OllamaChatServiceImpl(builder, collections, recommendations, verifier, 8192, 1024);
+        return new OllamaChatServiceImpl(builder, collections, recommendations, mock(com.trustworthyq.core.collection.pii.PiiResults.class), verifier, 8192, 1024);
     }
 
     private CollectionService.FileEvidence fileEvidence() {

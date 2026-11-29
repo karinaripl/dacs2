@@ -128,6 +128,23 @@ public class S3Archive {
         return plannedEntries(owner, impl, id, cascade).map(this::describePlan);
     }
 
+    public Mono<Void> deleteCopy(UUID owner, UUID impl, UUID id) {
+        return implementations.findById(owner, impl).then(database.sql("""
+                        SELECT id, state, created_at, payload::text AS payload FROM s3_archive
+                        WHERE owner_id = :owner AND impl_id = :impl AND id = :id FOR UPDATE
+                        """).bind("owner", owner).bind("impl", impl).bind("id", id)
+                .map((row, ignored) -> read(row)).one()
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.NOT_FOUND, "Архивная копия не найдена."))))
+                .flatMap(object -> {
+                    if (object.state() != State.ARCHIVED && object.state() != State.RESTORED) {
+                        return Mono.error(conflict("Удаление копии доступно после завершения архивирования."));
+                    }
+                    return storage.deleteCopy(owner, impl, object.details())
+                            .then(database.sql("DELETE FROM s3_archive WHERE owner_id = :owner AND impl_id = :impl AND id = :id")
+                                    .bind("owner", owner).bind("impl", impl).bind("id", id).fetch().rowsUpdated());
+                }).then().as(transaction::transactional);
+    }
+
     public Mono<ArchivedObject> delete(UUID owner, UUID impl, UUID id, boolean cascade, List<UUID> confirmed) {
         return entry(owner, impl, id).flatMap(selected -> {
             if (selected.state() == State.DELETED) return Mono.just(selected);

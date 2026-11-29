@@ -62,7 +62,7 @@ class SpringAiToolCallingIntegrationTest {
         });
 
         var service = new OllamaChatServiceImpl(ChatClient.builder(model), collections,
-                mock(RecommendationDecisionService.class), new ResearchAnswerVerifier(JsonMapper.builder().build()),
+                mock(RecommendationDecisionService.class), mock(com.trustworthyq.core.collection.pii.PiiResults.class), new ResearchAnswerVerifier(JsonMapper.builder().build()),
                 8192, 1024);
         List<String> response = service.stream(List.of(), "Проанализируй сбор", owner, run)
                 .collectList().block();
@@ -117,7 +117,7 @@ class SpringAiToolCallingIntegrationTest {
         });
 
         var service = new OllamaChatServiceImpl(ChatClient.builder(model), collections,
-                mock(RecommendationDecisionService.class), new ResearchAnswerVerifier(JsonMapper.builder().build()),
+                mock(RecommendationDecisionService.class), mock(com.trustworthyq.core.collection.pii.PiiResults.class), new ResearchAnswerVerifier(JsonMapper.builder().build()),
                 8192, 1024);
         List<String> response = service.stream(List.of(), "Подготовь отчёт по всему сбору", owner, run)
                 .collectList().block();
@@ -199,7 +199,7 @@ class SpringAiToolCallingIntegrationTest {
         });
 
         var service = new OllamaChatServiceImpl(ChatClient.builder(model), collections, recommendationService,
-                new ResearchAnswerVerifier(JsonMapper.builder().build()), 8192, 1024);
+                mock(com.trustworthyq.core.collection.pii.PiiResults.class), new ResearchAnswerVerifier(JsonMapper.builder().build()), 8192, 1024);
         Map<String, String> expected = Map.of(
                 "Проанализируй документ договора", "Путь = `" + path + "`",
                 "Проверь историю использования и аудит", "Качество аудита = `INCOMPLETE`",

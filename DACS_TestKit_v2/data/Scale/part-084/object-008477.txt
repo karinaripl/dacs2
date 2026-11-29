@@ -1,5 +1,0 @@
-DACS synthetic scale fixture v1
-Object: scale-008477
-Partition: 084
-Purpose: collection-size and pagination checks.
-This generated record contains no personal or business data.

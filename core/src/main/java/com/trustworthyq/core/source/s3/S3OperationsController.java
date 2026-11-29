@@ -94,5 +94,12 @@ public class S3OperationsController {
                 confirmation == null ? null : confirmation.ids());
     }
 
+    @DeleteMapping("/archive/{archiveId}/copy")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    public Mono<Void> deleteCopy(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                 @PathVariable UUID archiveId) {
+        return archive.deleteCopy(UUID.fromString(jwt.getSubject()), id, archiveId);
+    }
+
     public record DeletionConfirmation(java.util.List<UUID> ids) {}
 }

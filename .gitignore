@@ -27,6 +27,7 @@ target/
 /nbbuild/
 /dist/
 /testdata/
+/DACS_TestKit_v2/
 /nbdist/
 /.nb-gradle/
 build/
