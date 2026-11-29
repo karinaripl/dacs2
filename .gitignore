@@ -54,3 +54,6 @@ __pycache__/
 .env.*
 !.env.example
 !**/.env.example
+/.env.integration
+/.local-backups/
+/infra/integration-storage/

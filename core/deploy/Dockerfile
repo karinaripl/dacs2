@@ -3,7 +3,7 @@ WORKDIR /app
 COPY .mvn/ .mvn
 COPY mvnw pom.xml ./
 COPY src ./src
-RUN --mount=type=cache,target=/root/.m2 sh ./mvnw clean package -DskipTests
+RUN --mount=type=cache,target=/root/.m2 sh ./mvnw clean package -Dmaven.test.skip=true
 
 FROM eclipse-temurin:25-jre-alpine
 WORKDIR /app

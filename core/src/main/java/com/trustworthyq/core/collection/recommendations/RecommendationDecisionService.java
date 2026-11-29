@@ -14,6 +14,7 @@ import reactor.core.publisher.Mono;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Map;
+import java.util.List;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -51,10 +52,28 @@ public class RecommendationDecisionService {
         });
     }
 
-    public Mono<java.util.List<Recommendation>> forDocument(UUID owner, UUID run, String path) {
-        return recommendations.queue(owner,run).flatMap(queue -> decisions.decisions(owner,queue.implementationId()).collectMap(RecommendationDecision::recommendationId).map(stored -> queue.entries().stream()
-            .filter(detail -> detail.objects().stream().anyMatch(file -> path.equals(file.path())))
-            .map(detail -> { var previous=stored.get(detail.recommendation().id()); return queue.latest() && previous!=null && applies(previous,detail,queue,basis.fingerprint(detail),Instant.now()) ? detail.recommendation().withStatus(previous.status()) : detail.recommendation(); }).toList()));
+    public Mono<List<Recommendation>> forDocument(UUID owner, UUID run, String path) {
+        return recommendations.queue(owner, run).flatMap(queue ->
+                decisions.decisions(owner, queue.implementationId())
+                        .collectMap(RecommendationDecision::recommendationId)
+                        .map(stored -> queue.entries().stream()
+                                .filter(detail -> detail.objects().stream()
+                                        .anyMatch(file -> path.equals(file.path())))
+                                .map(detail -> {
+                                    var previous = stored.get(detail.recommendation().id());
+                                    return queue.latest() && previous != null
+                                            && applies(previous, detail, queue, basis.fingerprint(detail), Instant.now())
+                                            ? detail.recommendation().withStatus(previous.status())
+                                            : detail.recommendation();
+                                }).toList()));
+    }
+
+    /** Reuses the existing bounded recommendation analysis and returns only duplicate-related findings. */
+    public Mono<List<Detail>> duplicateFindings(UUID owner, UUID run) {
+        return recommendations.queue(owner, run).map(queue -> queue.entries().stream()
+                .filter(detail -> detail.recommendation().type() == Type.REMOVE_DUPLICATES
+                        || detail.recommendation().type() == Type.REVIEW_SIMILAR_FILES)
+                .toList());
     }
 
     public Mono<Detail> detail(UUID owner, UUID run, UUID id) {

@@ -99,13 +99,273 @@ class DocumentIndexTest {
         var result = index.page(CONTRACT, "graph", 0, 5).items().getFirst();
         assertThat(result.related()).extracting(DocumentIndex.Related::kind)
                 .containsExactly("IDENTICAL_CONTENT", "SHARED_IDENTIFIERS", "SHARED_FRAGMENTS");
+        assertThat(result.related().getFirst()).satisfies(duplicate -> {
+            assertThat(duplicate.basis()).isEqualTo("Совпадает SHA-256");
+            assertThat(duplicate.algorithm()).isEqualTo("SHA-256");
+            assertThat(duplicate.similarityPercent()).isNull();
+            assertThat(duplicate.preferredPath()).isEqualTo(CONTRACT);
+            assertThat(duplicate.groupSize()).isEqualTo(2);
+        });
         assertThat(index.blocked()).containsExactly(CONTRACT);
         assertThat(index.deletionPaths(REPORT, "etag", true)).containsExactly(REPORT);
     }
 
+    @Test
+    void unrelatedNamesExtensionsAndSimhashesDoNotCreateEdges() {
+        var first = new Document(CONTRACT, NOW, new Evidence(Set.of(), Set.of(), Set.of(), true, true, "a"),
+                "sha-a", facts("0123456789abcdef"), null, null);
+        var second = new Document("s3://docs/copy/agreement.pdf", NOW, new Evidence(Set.of(), Set.of(), Set.of(), true, true, "b"),
+                "sha-b", facts("0123456789abcdef"), null, null);
+        var index = DocumentIndex.build(RUN, List.of(), List.of(first, second), NOW);
+
+        assertThat(index.page(CONTRACT, "graph", 0, 5).items().getFirst().related()).isEmpty();
+        assertThat(index.page(CONTRACT, "graph", 0, 5).items().getFirst().references()).isEmpty();
+    }
+
+    @Test
+    void missingHashesAndEmptyInputProduceNoInventedDuplicateRelations() {
+        var missingHash = new Document(CONTRACT, NOW, new Evidence(Set.of(), Set.of(), Set.of(), true, true, "a"), null);
+        var anotherMissingHash = new Document(REPORT, NOW, new Evidence(Set.of(), Set.of(), Set.of(), true, true, "b"), null);
+        var index = DocumentIndex.build(RUN, List.of(), List.of(missingHash, anotherMissingHash), NOW);
+
+        assertThat(index.page(CONTRACT, "graph", 0, 5).items().getFirst().related()).isEmpty();
+        var empty = DocumentIndex.build(UUID.randomUUID(), List.of(), List.of(), NOW);
+        assertThat(empty.page("", "graph", 0, 5).items()).isEmpty();
+        assertThat(empty.complete()).isTrue();
+    }
+
+    @Test
+    void referenceEdgesExposeDirectionAndTheActualExtractedEvidence() {
+        var source = new Document(REPORT, NOW, new Evidence(Set.of("../contracts/agreement.pdf"), Set.of(), Set.of(),
+                true, true, "report-etag", Set.of(), Set.of("../contracts/agreement.pdf")), "report-hash");
+        var target = new Document(CONTRACT, NOW, new Evidence(Set.of(), Set.of(), Set.of(), true, true, "contract-etag"), "contract-hash");
+        var index = DocumentIndex.build(RUN, List.of(), List.of(source, target), NOW);
+
+        var edge = index.page(CONTRACT, "graph", 0, 5).items().getFirst().referenceEdges().getFirst();
+        assertThat(edge.fromPath()).isEqualTo(REPORT);
+        assertThat(edge.toPath()).isEqualTo(CONTRACT);
+        assertThat(edge.direction()).isEqualTo("INCOMING");
+        assertThat(edge.algorithm()).isEqualTo("DOCUMENT_REFERENCE_EXTRACTION_V1");
+        assertThat(edge.evidence()).containsExactly(new DocumentIndex.ReferenceProof("../contracts/agreement.pdf", "DOCUMENT_LINK"));
+    }
+
+    @Test
+    void dependencyResearchKeepsDirectHopsSeparateFromTransitivePathsAndDetectsCycles() {
+        String a = "s3://docs/a.md";
+        String b = "s3://docs/b.md";
+        String c = "s3://docs/c.md";
+        var fileA = referenceFile(a, "./b.md");
+        var fileB = referenceFile(b, "./c.md");
+        var fileC = referenceFile(c, "./a.md");
+        var index = DocumentIndex.build(RUN, List.of(), List.of(fileA, fileB, fileC), NOW);
+
+        var outgoing = index.dependencyResearch(a, "OUTGOING", 5, 10).orElseThrow();
+
+        assertThat(outgoing.paths()).extracting(DocumentIndex.DependencyPath::targetPath)
+                .containsExactly(b, c, a);
+        assertThat(outgoing.paths()).extracting(DocumentIndex.DependencyPath::depth).containsExactly(1, 2, 3);
+        assertThat(outgoing.paths().get(0).edges()).hasSize(1);
+        assertThat(outgoing.paths().get(1).edges()).hasSize(2);
+        assertThat(outgoing.paths().get(2).cycle()).isTrue();
+        assertThat(outgoing.cyclesDetected()).isTrue();
+        assertThat(outgoing.complete()).isTrue();
+        assertThat(outgoing.paths().get(0).edges().getFirst()).satisfies(edge -> {
+            assertThat(edge.traversalFrom()).isEqualTo(a);
+            assertThat(edge.traversalTo()).isEqualTo(b);
+            assertThat(edge.referenceFromPath()).isEqualTo(a);
+            assertThat(edge.referenceToPath()).isEqualTo(b);
+            assertThat(edge.direction()).isEqualTo("OUTGOING");
+        });
+
+        var incoming = index.dependencyResearch(c, "INCOMING", 5, 10).orElseThrow();
+        assertThat(incoming.paths()).extracting(DocumentIndex.DependencyPath::targetPath).containsExactly(b, a, c);
+        assertThat(incoming.paths().getFirst().edges().getFirst().direction()).isEqualTo("INCOMING");
+        assertThat(incoming.paths().getFirst().edges().getFirst().referenceFromPath()).isEqualTo(b);
+        assertThat(incoming.paths().getFirst().edges().getFirst().referenceToPath()).isEqualTo(c);
+    }
+
+    @Test
+    void dependencyResearchMarksDepthAndNodeTruncationAndExcludesUnprovenMentions() {
+        String a = "s3://docs/a.md";
+        var index = DocumentIndex.build(RUN, List.of(), List.of(
+                referenceFile(a, "./b.md"),
+                referenceFile("s3://docs/b.md", "./c.md"),
+                referenceFile("s3://docs/c.md", "./d.md"),
+                new Document("s3://docs/d.md", NOW,
+                        new Evidence(Set.of("./ghost.md"), Set.of(), Set.of(), true, true, "d", Set.of(), null), "d-hash")
+        ), NOW);
+
+        var depthBounded = index.dependencyResearch(a, "OUTGOING", 1, 50).orElseThrow();
+        var nodeBounded = index.dependencyResearch(a, "OUTGOING", 5, 2).orElseThrow();
+
+        assertThat(depthBounded.paths()).hasSize(1);
+        assertThat(depthBounded.complete()).isFalse();
+        assertThat(depthBounded.limitations()).contains("TRAVERSAL_LIMIT_REACHED");
+        assertThat(nodeBounded.visitedNodes()).isEqualTo(2);
+        assertThat(nodeBounded.complete()).isFalse();
+        assertThat(nodeBounded.paths()).noneMatch(path -> path.targetPath().endsWith("ghost.md"));
+    }
+
+    @Test
+    void compareSeparatesExactBinaryIdentityFromFingerprintSimilarityAndReferenceEvidence() {
+        String firstPath = "s3://docs/first.md";
+        String secondPath = "s3://docs/second.md";
+        var first = new Document(firstPath, NOW, new Evidence(Set.of("./second.md"), Set.of(), Set.of(),
+                true, true, "first", Set.of("a", "b", "c"), Set.of("./second.md")), "hash-a");
+        var second = new Document(secondPath, NOW, new Evidence(Set.of(), Set.of(), Set.of(),
+                true, true, "second", Set.of("b", "c", "d"), Set.of()), "hash-b");
+        var index = DocumentIndex.build(RUN, List.of(), List.of(first, second), NOW);
+
+        var comparison = index.compare(firstPath, secondPath).orElseThrow();
+
+        assertThat(comparison.exactBinaryDuplicate()).isFalse();
+        assertThat(comparison.binaryHashAlgorithm()).isEqualTo("SHA-256");
+        assertThat(comparison.sharedTextFingerprints()).isEqualTo(2);
+        assertThat(comparison.fingerprintJaccard()).isEqualTo(0.5);
+        assertThat(comparison.textComparisonMethod()).isEqualTo("JACCARD_TEXT_FINGERPRINTS_V1");
+        assertThat(comparison.directReferenceEvidence()).containsExactly(
+                new DocumentIndex.ReferenceProof("./second.md", "DOCUMENT_LINK"));
+        assertThat(comparison.limitations()).isEmpty();
+    }
+
+    private static Document referenceFile(String path, String explicitLink) {
+        return new Document(path, NOW, new Evidence(Set.of(explicitLink), Set.of(), Set.of(), true, true,
+                path, Set.of(), Set.of(explicitLink)), path + "-hash");
+    }
+
+    @Test
+    void fullGraphContainsAllNodesAndDeduplicatedTypedEdges() {
+        String target = "s3://docs/reports/target.txt";
+        String copy = "s3://docs/reports/target-copy.txt";
+        String shared = "s3://docs/reports/shared.txt";
+        String idFirst = "s3://docs/id-first.txt";
+        String idSecond = "s3://docs/id-second.txt";
+        Set<String> words = Set.of("word:one", "word:two", "word:three", "word:four");
+        var source = new Document(REPORT, NOW,
+                new Evidence(Set.of("./target.txt"), Set.of(), Set.of(), true, true, "source",
+                        Set.of(), Set.of("./target.txt")), "source-hash");
+        var targetFile = new Document(target, NOW, new Evidence(Set.of(), Set.of(), Set.of(),
+                true, true, "target", words, Set.of()), "duplicate-hash");
+        var copyFile = new Document(copy, NOW, new Evidence(Set.of(), Set.of(), Set.of(),
+                true, true, "copy", words, Set.of()), "duplicate-hash");
+        var sharedFile = new Document(shared, NOW, new Evidence(Set.of(), Set.of(), Set.of(),
+                true, true, "shared", words, Set.of()), "shared-hash");
+        var firstIdentifier = new Document(idFirst, NOW, new Evidence(Set.of(), Set.of(), Set.of(),
+                true, true, "id-first", Set.of("id:project"), Set.of()), "id-first-hash");
+        var secondIdentifier = new Document(idSecond, NOW, new Evidence(Set.of(), Set.of(), Set.of(),
+                true, true, "id-second", Set.of("id:project"), Set.of()), "id-second-hash");
+        var index = DocumentIndex.build(RUN, List.of(),
+                List.of(source, targetFile, copyFile, sharedFile, firstIdentifier, secondIdentifier), NOW);
+
+        var graph = index.graph();
+        assertThat(graph.items()).hasSize(6);
+        assertThat(graph.complete()).isTrue();
+        assertThat(graph.edges()).filteredOn(edge -> "DOCUMENT_REFERENCE".equals(edge.kind()))
+                .singleElement().satisfies(edge -> {
+                    assertThat(edge.fromPath()).isEqualTo(REPORT);
+                    assertThat(edge.toPath()).isEqualTo(target);
+                    assertThat(edge.directed()).isTrue();
+                    assertThat(edge.evidence()).containsExactly(new DocumentIndex.ReferenceProof("./target.txt", "DOCUMENT_LINK"));
+                });
+        assertThat(graph.edges()).filteredOn(edge -> "IDENTICAL_CONTENT".equals(edge.kind()))
+                .singleElement().satisfies(edge -> {
+                    assertThat(edge.directed()).isFalse();
+                    assertThat(Set.of(edge.fromPath(), edge.toPath())).containsExactlyInAnyOrder(target, copy);
+                });
+        assertThat(graph.edges()).filteredOn(edge -> "SHARED_FRAGMENTS".equals(edge.kind()))
+                .extracting(edge -> Set.of(edge.fromPath(), edge.toPath()))
+                .contains(Set.of(target, shared), Set.of(copy, shared));
+        assertThat(graph.edges()).filteredOn(edge -> "SHARED_IDENTIFIERS".equals(edge.kind()))
+                .singleElement().satisfies(edge -> {
+                    assertThat(edge.directed()).isFalse();
+                    assertThat(Set.of(edge.fromPath(), edge.toPath())).containsExactlyInAnyOrder(idFirst, idSecond);
+                });
+        assertThat(graph.edges()).extracting(edge -> edge.kind() + "\u0000" + edge.fromPath() + "\u0000" + edge.toPath())
+                .doesNotHaveDuplicates();
+    }
+
+    @Test
+    void graphIncludesSharedFingerprintsBeyondTheInteractiveResultPostingsLimit() {
+        Set<String> words = Set.of("word:one", "word:two", "word:three", "word:four");
+        var files = java.util.stream.IntStream.range(0, 40).mapToObj(index -> new Document(
+                "s3://docs/shared-" + index + ".txt", NOW,
+                new Evidence(Set.of(), Set.of(), Set.of(), true, true, "shared-" + index,
+                        words, Set.of()), "hash-" + index)).toList();
+
+        var graph = DocumentIndex.build(RUN, List.of(), files, NOW).graph();
+
+        assertThat(graph.items()).hasSize(40);
+        assertThat(graph.complete()).isTrue();
+        assertThat(graph.edges()).hasSize(40 * 39 / 2);
+        assertThat(graph.edges()).allMatch(edge -> "SHARED_FRAGMENTS".equals(edge.kind()) && !edge.directed());
+    }
+
+    @Test
+    void legacyReferenceWithoutExplicitLinkEvidenceIsNotShownAsDirectedGraphEdge() {
+        var legacy = new Document(REPORT, NOW, new Evidence(Set.of("../contracts/agreement.pdf"), Set.of(), Set.of(),
+                true, true, "legacy", Set.of(), null), "report-hash");
+        var target = new Document(CONTRACT, NOW, new Evidence(Set.of(), Set.of(), Set.of(),
+                true, true, "target", Set.of(), Set.of()), "target-hash");
+
+        var graph = DocumentIndex.build(RUN, List.of(), List.of(legacy, target), NOW).graph();
+
+        assertThat(graph.complete()).isFalse();
+        assertThat(graph.edges()).noneMatch(edge -> "DOCUMENT_REFERENCE".equals(edge.kind()));
+    }
+
+    @Test
+    void bareFilenameMentionDoesNotBecomeADirectedDependency() {
+        var source = new Document(REPORT, NOW, new Evidence(Set.of("../contracts/agreement.pdf"), Set.of(), Set.of(),
+                true, true, "report-etag", Set.of(), Set.of()), "report-hash");
+        var target = new Document(CONTRACT, NOW,
+                new Evidence(Set.of(), Set.of(), Set.of(), true, true, "contract-etag"), "contract-hash");
+        var index = DocumentIndex.build(RUN, List.of(), List.of(source, target), NOW);
+
+        assertThat(index.nodes().get(REPORT).links()).isEmpty();
+        assertThat(index.incoming()).doesNotContainKey(CONTRACT);
+        assertThat(index.complete()).isTrue();
+    }
+
+    @Test
+    void relatedResultsArePagedAndTheTypeFilterIsAppliedBeforePaging() {
+        var files = new java.util.ArrayList<Document>();
+        files.add(relatedFile(CONTRACT, "same"));
+        for (int index = 0; index < 13; index++) {
+            files.add(relatedFile("s3://docs/copy-" + index + ".txt", "same"));
+        }
+        var index = DocumentIndex.build(RUN, List.of(), files, NOW);
+
+        var first = index.page(CONTRACT, "graph", 0, 5, 0, "IDENTICAL_CONTENT").items().getFirst();
+        var second = index.page(CONTRACT, "graph", 0, 5, 12, "IDENTICAL_CONTENT").items().getFirst();
+        assertThat(first.relatedTotal()).isEqualTo(13);
+        assertThat(first.related()).hasSize(12);
+        assertThat(first.relatedNextOffset()).isEqualTo(12L);
+        assertThat(second.related()).hasSize(1);
+        assertThat(second.related().getFirst().path()).isNotIn(first.related().stream().map(DocumentIndex.Related::path).toList());
+        assertThat(index.page(CONTRACT, "graph", 0, 5, 0, "SHARED_FRAGMENTS").items().getFirst().related()).isEmpty();
+    }
+
+    @Test
+    void unsupportedOrMissingEvidenceMakesGraphCompletenessExplicit() {
+        var unsupported = new Document(CONTRACT, NOW, new Evidence(Set.of(), Set.of(), Set.of(), false, false, "etag"), "hash");
+        var index = DocumentIndex.build(RUN, List.of(), List.of(unsupported), NOW);
+
+        assertThat(index.complete()).isFalse();
+        assertThatThrownBy(() -> index.deletionPaths(CONTRACT, "etag", true)).isInstanceOf(ResponseStatusException.class);
+    }
+
     private Document relatedFile(String path, String sha256, String... hashes) {
         return new Document(path, NOW.minusSeconds(60),
-                new Evidence(Set.of(), Set.of(), Set.of(), true, true, "etag", Set.of(hashes)), sha256);
+                new Evidence(Set.of(), Set.of(), Set.of(), true, true, "etag", Set.of(hashes)), sha256,
+                null, null, "abc".equals(sha256) ? CONTRACT : null);
+    }
+
+    private Document relatedFile(String path, String sha256) {
+        return relatedFile(path, sha256, new String[0]);
+    }
+
+    private DocumentIndex.FileFacts facts(String simhash) {
+        return new DocumentIndex.FileFacts("pdf", 100L, NOW, NOW, NOW, null, null, null, null, simhash);
     }
 
     private List<Document> files() {
@@ -113,6 +373,7 @@ class DocumentIndexTest {
     }
 
     private Document file(String path, String... links) {
-        return new Document(path, NOW.minusSeconds(60), new Evidence(Set.of(links), Set.of(), Set.of(), true, true, "etag"), "hash");
+        return new Document(path, NOW.minusSeconds(60),
+                new Evidence(Set.of(links), Set.of(), Set.of(), true, true, "etag", Set.of(), Set.of(links)), "hash");
     }
 }

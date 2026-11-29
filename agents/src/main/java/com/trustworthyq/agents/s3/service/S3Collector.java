@@ -16,6 +16,7 @@ import org.springframework.stereotype.Component;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.client.config.SdkAdvancedClientOption;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
@@ -70,13 +71,12 @@ class S3Collector implements SourceCollector {
     public void collect(String configJson, Map<UUID, String> contentRules, Consumer<ObjectMetadata> output) throws IOException {
         S3SourceConfig config = json.readValue(configJson, S3SourceConfig.class);
         try (S3Client client = authenticate(config)) {
-            var statistics = auditReader.read(client, config);
+            var audit = auditReader.read(client, config);
             var objects = client.listObjectsV2Paginator(request -> request.bucket(config.bucket())
                     .prefix(config.prefix()).fetchOwner(true)).contents();
 
             for (S3Object object : objects) {
-                var access = config.auditLog() == null ? null : statistics.getOrDefault(
-                        object.key(), new ObjectMetadata.AccessStatistics(0, null, config.auditLog().coverageStart(), config.auditLog().coverageEnd()));
+                var access = auditReaderStatistics(audit, object.key(), config);
                 output.accept(readObject(client, config.bucket(), object, access, contentRules));
             }
         } catch (S3Exception exception) {
@@ -95,8 +95,14 @@ class S3Collector implements SourceCollector {
                 .credentialsProvider(StaticCredentialsProvider.create(credentials))
                 .forcePathStyle(true)
                 .overrideConfiguration(options -> options.apiCallTimeout(Duration.ofMinutes(10))
-                        .apiCallAttemptTimeout(Duration.ofMinutes(5)))
+                        .apiCallAttemptTimeout(Duration.ofMinutes(5))
+                        .putAdvancedOption(SdkAdvancedClientOption.USER_AGENT_PREFIX, "DACS-Collection-Scanner"))
                 .build();
+    }
+
+    private ObjectMetadata.AccessStatistics auditReaderStatistics(MinioAuditReader.AuditReadResult audit,
+                                                                  String key, S3SourceConfig config) {
+        return audit.forKey(key, config);
     }
 
     private ObjectMetadata readObject(S3Client client, String bucket, S3Object object,
@@ -140,7 +146,7 @@ class S3Collector implements SourceCollector {
                 .toList();
 
         Instant lastAccess = readTimestamp(response.metadata().get("last-access-time"));
-        if (statistics != null && statistics.lastReadTime() != null
+        if (statistics != null && "VERIFIED".equals(statistics.quality()) && statistics.lastReadTime() != null
                 && (lastAccess == null || statistics.lastReadTime().isAfter(lastAccess))) {
             lastAccess = statistics.lastReadTime();
         }
@@ -150,7 +156,7 @@ class S3Collector implements SourceCollector {
                 owner == null || owner.id() == null || owner.id().isBlank() ? null
                         : new ObjectMetadata.Owner(owner.id(), owner.displayName()),
                 grants == null || (!acl.grants().isEmpty() && grants.isEmpty()) ? null : grants,
-                hashes.sha256(), hashes.simhash(), statistics, pii, documentEvidence);
+                hashes.sha256(), hashes.simhash(), statistics, pii, documentEvidence, response.versionId());
     }
 
     private GetObjectAclResponse readAcl(S3Client client, String bucket, String key, String versionId) {

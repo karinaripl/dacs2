@@ -17,6 +17,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.util.UUID;
+import java.util.Set;
 import java.nio.charset.StandardCharsets;
 
 @RestController
@@ -91,9 +92,22 @@ public class DocumentsController {
                                               @RequestParam(defaultValue = "") String search,
                                               @RequestParam(defaultValue = "all") String mode,
                                               @RequestParam(defaultValue = "0") long offset,
+                                              @RequestParam(defaultValue = "0") long relatedOffset,
+                                              @RequestParam(defaultValue = "ALL") String relationType,
                                               @RequestParam(defaultValue = "25") int limit) {
+        if (!Set.of("ALL", "DOCUMENT_REFERENCE", "IDENTICAL_CONTENT", "SHARED_IDENTIFIERS", "SHARED_FRAGMENTS")
+                .contains(relationType)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown graph relation type");
+        }
         boolean graph = "graph".equals(mode) || "linked".equals(mode) || "document".equals(mode);
-        return documents.load(owner(jwt), impl, run, graph).map(index -> index.page(search, mode, offset, limit));
+        return documents.load(owner(jwt), impl, run, graph)
+                .map(index -> index.page(search, mode, offset, limit, relatedOffset, relationType));
+    }
+
+    @GetMapping("/{impl}/graph")
+    public Mono<DocumentIndex.Graph> graph(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID impl,
+                                           @RequestParam(required = false) UUID run) {
+        return documents.load(owner(jwt), impl, run, true).map(DocumentIndex.Index::graph);
     }
 
     @GetMapping("/{impl}/archive")

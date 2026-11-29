@@ -193,7 +193,8 @@ public class AgentResponseRepository {
                     FROM objects
                     WINDOW duplicates AS (PARTITION BY hash)
                 )
-                SELECT object::text, created_at, hash IS NOT NULL AND modified < newest AS newer_duplicate,
+                SELECT object::text, created_at,
+                       CASE WHEN hash IS NULL OR modified IS NULL THEN NULL ELSE modified < newest END AS newer_duplicate,
                        CASE WHEN hash IS NOT NULL AND copies > 1 THEN preferred END AS preferred
                 FROM ranked
                 WHERE NOT :recommendationsOnly OR coalesce(object->'pii'->>'status', '')
@@ -207,12 +208,12 @@ public class AgentResponseRepository {
         return bounded
                 .map((row, metadata) -> new ScoringObject(mapper.readTree(row.get("object", String.class)),
                         row.get("created_at", java.time.OffsetDateTime.class).toInstant(),
-                        Boolean.TRUE.equals(row.get("newer_duplicate", Boolean.class)),
+                        row.get("newer_duplicate", Boolean.class),
                         row.get("preferred", String.class)))
                 .all();
     }
 
-    public record ScoringObject(JsonNode object, java.time.Instant asOf, boolean newerDuplicate,
+    public record ScoringObject(JsonNode object, java.time.Instant asOf, Boolean newerDuplicate,
                                 String preferredPath) {
     }
 

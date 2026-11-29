@@ -1,6 +1,6 @@
 import { Select } from './Select'
 import { t, locale } from './i18n'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { Archive, Plus, ArrowLeft, ArrowRight, File, RefreshCw } from 'lucide-react'
 import { DocumentInfoDialog } from './DocumentWorkspace'
@@ -10,6 +10,9 @@ import { PageHeading } from './PageHeading'
 import { useNotify } from './Notifications'
 import { useConfirm } from './ConfirmDialog'
 import { ApiError, KEYCLOAK_LOGIN_URL, requestJson, requestVoid } from './api'
+import { signalLabels, usageLabels } from './recommendations'
+import { graphCoverageMessage, referenceProofLabel, relationLabel, runUnavailableMessage, uniqueGraphEdges } from './dependencyGraph'
+import type { GraphEdge, RelationKind } from './dependencyGraph'
 
 export const S3_SOURCE = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a14'
 export const FILE_STORAGE_SOURCE = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a15'
@@ -25,8 +28,39 @@ export type RunEntry = RunStatus & { createdAt: string }
 export type Page<T> = { items: T[]; nextOffset: number | null; total?: number | null }
 type Location = { bucket: string; key: string }
 type DocumentTemplate = { id: string; name: string; pathContains: string; nameContains: string; contentContains: string; retentionDays: number | null; retentionYears: number | null }
-type RelatedDocument = { path: string; kind: 'IDENTICAL_CONTENT' | 'SHARED_FRAGMENTS' | 'SHARED_IDENTIFIERS'; sharedFragments: number }
-export type DocumentItem = { path: string; templates: { id: string; name: string; retainUntil: string | null; active: boolean }[]; needsScan: boolean; deleteBlocked: boolean; references: string[]; referencedBy: string[]; related: RelatedDocument[] }
+type RelatedDocument = {
+  path: string; kind: RelationKind; sharedFragments: number; basis: string; algorithm: string
+  similarityPercent: number | null; preferredPath: string | null; preferredReason: string | null; groupSize: number
+}
+type ReferenceProof = { value: string; kind: 'DOCUMENT_LINK' | 'FILE_MENTION' | 'REFERENCE_SOURCE_UNKNOWN' }
+type ReferenceEdge = { fromPath: string; toPath: string; direction: 'INCOMING' | 'OUTGOING'; algorithm: string; evidence: ReferenceProof[] }
+type FileFacts = {
+  extension: string | null; sizeBytes: number | null; creationTime: string | null; modificationTime: string | null; lastAccessTime: string | null
+  owner: { id: string | null; displayName: string | null } | null
+  accessRights: { type: string | null; principal: string | null; permission: string | null }[] | null
+  accessStatistics: { successfulReads: number | null; lastReadTime: string | null; coverageStart: string | null; coverageEnd: string | null; quality: string | null; qualityReason: string | null } | null
+  sha256: string | null; simhash: string | null
+}
+type AgingAssessment = {
+  path: string; u: number | null; b: number; s: number | null; status: string; usageReason: string
+  signals: { rule: string; weight: number }[]; preferredPath: string | null; recommendation: string
+  responseState: string; piiStatus: string | null
+  evidence: { usageBasis: string; auditQuality: string; coverageStart: string | null; coverageEnd: string | null
+    lastReadTime: string | null; successfulReads: number | null; usageKnown: boolean; usageReason: string
+    rotSignals: { rule: string; weight: number }[]; b: number; s: number | null; status: string
+    limitations: string[]; rotEvidenceComplete: boolean; coolingThreshold: number; obsoleteThreshold: number
+    trace: { schemaVersion: number; metrics: { metric: string; formulaVersion: string
+      inputs: { id: string; value: string | null; source: string; confidence: string; reason: string | null
+        observedAt: string | null; validFrom: string | null; validUntil: string | null }[]
+      rules: { ruleId: string; applied: boolean; evaluated?: boolean; coefficient: number; explanation: string }[]
+      intermediateValues: number[]; result: number | null; classification: string; limitations: string[] }[] } | null } | null
+}
+export type DocumentItem = {
+  path: string; templates: { id: string; name: string; retainUntil: string | null; active: boolean }[]
+  needsScan: boolean; deleteBlocked: boolean; references: string[]; referencedBy: string[]; related: RelatedDocument[]
+  facts: FileFacts | null; aging: AgingAssessment | null; preferredPath: string | null; referenceEdges: ReferenceEdge[]
+  relatedTotal: number; relatedNextOffset: number | null; relatedComplete: boolean
+}
 export type DocumentPage = Page<DocumentItem> & { complete: boolean }
 type ArchiveEntry = { id: string; state: string; createdAt: string; details: { source: Location; destination: Location; sizeBytes: number } }
 type ArchivePreview = { source: Location; destination: Location; sizeBytes: number }
@@ -387,108 +421,258 @@ export function DocumentBrowser({ implId, runId, onGraph }: {
   </section>
 }
 
-function DocumentGraph({ implId, runId, target }: { implId: string; runId: string; target: string }) {
+function FileDetails({ focus }: { focus: DocumentItem }) {
+  const facts = focus.facts
+  const aging = focus.aging
+  const fileName = focus.path.slice(focus.path.lastIndexOf('/') + 1)
+  const extension = facts?.extension ? facts.extension.toUpperCase() : null
+  const bytes = facts?.sizeBytes
+  const sizeLabel = bytes == null ? t('Нет данных от источника') : new Intl.NumberFormat(locale()).format(bytes) + ' ' + t('Б')
+  const ageLabels: Record<string, string> = {
+    ACTIVE: t('Активен'), COOLING: t('Остывает'), OBSOLETE: t('Устарел'), INSUFFICIENT_DATA: t('Недостаточно данных'),
+  }
+  const qualityLabels: Record<string, string> = {
+    VERIFIED: t('подтверждён'), INCOMPLETE: t('неполон'), INVALID: t('недостоверен'), NOT_PROVIDED: t('не предоставлен'),
+  }
+  const confidenceLabels: Record<string, string> = {
+    CONFIRMED: t('подтверждён'), INFERRED: t('выведен из данных'), MISSING: t('отсутствует'),
+    INCOMPLETE: t('неполон'), INVALID: t('некорректен'), CONFLICTING: t('противоречив'),
+  }
+  const limitationLabels: Record<string, string> = {
+    OWNER_ACTIVITY_UNKNOWN: t('нет данных об активности владельца'),
+    MODIFICATION_TIME_UNKNOWN: t('источник не предоставил дату изменения'),
+    FILE_SIZE_UNKNOWN: t('источник не предоставил размер файла'),
+    AUDIT_LOG_NOT_PROVIDED: t('журнал обращений не предоставлен'),
+    AUDIT_QUALITY_NOT_PROVIDED: t('качество журнала не определено'),
+    AUDIT_COVERAGE_NOT_DECLARED: t('период покрытия журнала не указан'),
+    AUDIT_LOG_UNAVAILABLE: t('журнал обращений недоступен'),
+    AUDIT_EVENTS_INVALID: t('журнал содержит некорректные события'),
+    AUDIT_QUALITY_INCOMPLETE: t('журнал обращений неполон'),
+    AUDIT_QUALITY_INVALID: t('журнал обращений содержит некорректные события'),
+    AUDIT_COVERAGE_INVALID: t('период покрытия аудита некорректен'),
+    AUDIT_COVERAGE_STALE: t('период покрытия аудита устарел'),
+    AUDIT_READ_COUNT_MISSING: t('в аудите отсутствует счётчик чтений'),
+    AUDIT_READ_OUTSIDE_COVERAGE: t('время чтения выходит за период аудита'),
+    AUDIT_READ_STATISTICS_INCONSISTENT: t('счётчик чтений не согласуется с последним чтением'),
+  }
+  const usageLabel = aging ? usageLabels[aging.usageReason] ?? t('Основание оценки не определено') : t('Оценка недоступна')
+  const preferred = focus.preferredPath ?? aging?.preferredPath ?? null
+  return <section className="graph-file-details" aria-label={t('Подробности выбранного файла')}>
+    <div className="graph-detail-section">
+      <h3>{t('Основная информация')}</h3>
+      <dl className="result-details">
+        <div><dt>{t('Файл')}</dt><dd>{fileName}</dd></div>
+        <div><dt>{t('Расположение')}</dt><dd>{focus.path}</dd></div>
+        <div><dt>{t('Формат')}</dt><dd>{extension ?? t('Нет данных от источника')}</dd></div>
+        <div><dt>{t('Размер')}</dt><dd>{sizeLabel}</dd></div>
+        <div><dt>{t('Создан')}</dt><dd>{facts?.creationTime ? date(facts.creationTime) : t('Нет данных от источника')}</dd></div>
+        <div><dt>{t('Изменён')}</dt><dd>{facts?.modificationTime ? date(facts.modificationTime) : t('Нет данных от источника')}</dd></div>
+        <div><dt>{t('Владелец')}</dt><dd>{facts?.owner?.displayName || facts?.owner?.id || t('Нет данных от источника')}</dd></div>
+        <div><dt>{t('Последний доступ')}</dt><dd>{facts?.lastAccessTime
+          ? `${date(facts.lastAccessTime)} · ${t('метаданные источника, не журнал обращений')}`
+          : t('Нет данных от источника')}</dd></div>
+      </dl>
+      <details className="graph-technical-details"><summary>{t('Права доступа и технические данные')}</summary>
+        {facts?.sha256 && <p>SHA‑256: <code>{facts.sha256}</code></p>}
+        {facts?.simhash && <p>SimHash: <code>{facts.simhash}</code> · {t('в графе не используется для оценки процента сходства')}.</p>}
+        {facts?.accessRights == null
+          ? <p>{t('Права доступа не предоставлены источником.')}</p>
+          : facts.accessRights.length === 0 ? <p>{t('Источник вернул пустой список прав.')}</p>
+            : <ul>{facts.accessRights.map((grant, index) => <li key={`${grant.principal}-${index}`}>
+              {[grant.type, grant.principal, grant.permission].filter(Boolean).join(' · ') || t('Право без описания')}
+            </li>)}</ul>}
+      </details>
+    </div>
+    <div className="graph-detail-section">
+      <h3>{t('Оценка состояния')}</h3>
+      {aging ? <>
+        <p><span className="result-badge">{ageLabels[aging.status] ?? aging.status}</span>
+          {' · '}{t('Скор старения S')}: {aging.s == null ? t('не рассчитан') : aging.s.toLocaleString(locale(), { maximumFractionDigits: 1 })}
+        </p>
+        <p className="recommendation-muted">{usageLabel}. {t('Качество аудита')}: {qualityLabels[aging.evidence?.auditQuality ?? facts?.accessStatistics?.quality ?? 'NOT_PROVIDED'] ?? t('не определено')}.
+          {!aging.evidence?.usageKnown && ' ' + t('U и S не рассчитаны, потому что данных недостаточно.')}
+          {aging.evidence?.usageKnown && !aging.evidence.rotEvidenceComplete && ' ' + t('ROT B рассчитан по подтверждённым сигналам; часть исходных признаков отсутствует.')}</p>
+        <dl className="result-details">
+          <div><dt>{t('Использование U')}</dt><dd>{aging.u == null ? t('Нет данных') : aging.u.toLocaleString(locale(), { maximumFractionDigits: 2 })}</dd></div>
+          <div><dt>{t('ROT B')}</dt><dd>{aging.b.toLocaleString(locale(), { maximumFractionDigits: 2 })}{aging.evidence && !aging.evidence.rotEvidenceComplete ? ' · ' + t('по доступным признакам') : ''}</dd></div>
+        {facts?.accessStatistics?.successfulReads != null && <div><dt>{t('Чтения по журналу')}</dt><dd>
+            {new Intl.NumberFormat('ru').format(facts.accessStatistics.successfulReads)}
+            {facts.accessStatistics.coverageStart && facts.accessStatistics.coverageEnd
+              ? ` · ${date(facts.accessStatistics.coverageStart)} — ${date(facts.accessStatistics.coverageEnd)}` : ' · ' + t('покрытие не указано')}
+            {facts.accessStatistics.quality ? ` · ${t('аудит')} ${qualityLabels[facts.accessStatistics.quality] ?? facts.accessStatistics.quality}` : ''}
+          </dd></div>}
+        </dl>
+        {aging.signals.length > 0 && <ul className="result-signals" aria-label={t('Признаки оценки')}>
+          {aging.signals.map(signal => <li key={signal.rule}>{signalLabels[signal.rule] ?? signal.rule} · {t('вес')} {signal.weight}</li>)}
+        </ul>}
+        {aging.evidence && <p className="recommendation-muted">
+          {t('Статус рассчитан Core по S и порогам: охлаждение от')} {aging.evidence.coolingThreshold}, {t('устаревание от')} {aging.evidence.obsoleteThreshold}.
+        </p>}
+        {aging.evidence?.limitations.length ? <p className="recommendation-muted">
+          {t('Ограничения')}: {aging.evidence.limitations.map(item => limitationLabels[item] ?? item).join('; ')}
+        </p> : null}
+        {aging.evidence?.trace && <details className="graph-technical-details">
+          <summary>{t('Трассировка расчёта')} · {t('схема')} {aging.evidence.trace.schemaVersion}</summary>
+          {aging.evidence.trace.metrics.map(metric => <section key={`${metric.metric}-${metric.formulaVersion}`}>
+            <h4>{metric.metric} · {metric.formulaVersion}</h4>
+            <p>{metric.classification}{metric.result == null ? ' · ' + t('результат не рассчитан') : ` · ${t('результат')} ${metric.result}`}</p>
+            {metric.inputs.length > 0 && <ul>{metric.inputs.map(fact => <li key={fact.id}>
+              {fact.id}: {fact.value ?? t('нет значения')} · {fact.source} · {confidenceLabels[fact.confidence] ?? fact.confidence}
+              {fact.reason ? ` · ${fact.reason}` : ''}
+            </li>)}</ul>}
+            {metric.rules.length > 0 && <ul>{metric.rules.map(rule => <li key={rule.ruleId}>
+              {rule.ruleId}: {rule.evaluated === false ? t('не оценено') : rule.applied ? t('применено') : t('не применено')} · {t('коэффициент')} {rule.coefficient} · {rule.explanation}
+            </li>)}</ul>}
+            {metric.intermediateValues.length > 0 && <p className="recommendation-muted">
+              {t('Промежуточные значения')}: {metric.intermediateValues.join(' → ')}
+            </p>}
+            {metric.limitations.length > 0 && <p className="recommendation-muted">
+              {t('Ограничения расчёта')}: {metric.limitations.map(item => limitationLabels[item] ?? item).join('; ')}
+            </p>}
+          </section>)}
+        </details>}
+      </> : <p>{t('Оценка старения недоступна для выбранного результата.')}</p>}
+      {preferred && <p className="graph-preferred-note">
+        {t('Предпочтительный файл в группе точных копий')}: <code>{preferred}</code>. {t('Он выбран по более поздней дате изменения; при равенстве — по пути.')}
+      </p>}
+    </div>
+  </section>
+}
+
+type GraphResponse = { runId: string; items: DocumentItem[]; edges: GraphEdge[]; complete: boolean }
+const noGraphItems: DocumentItem[] = []
+
+function DependencyGraphBrowser({ implId, runId, target }: { implId: string; runId: string; target: string }) {
+  const graph = useQuery<GraphResponse>(url('/api/documents/' + encodeURIComponent(implId) + '/graph', { run: runId || null }))
+  const nodes = graph.data?.items ?? noGraphItems
+  const [selectedPath, setSelectedPath] = useState(target)
   const [search, setSearch] = useState('')
-  const [query, setQuery] = useState('')
-  const [offset, setOffset] = useState(0)
-  const [selected, setSelected] = useState(target)
   const [browse, setBrowse] = useState(false)
+  const [offset, setOffset] = useState(0)
+  const focus = nodes.find(node => node.path === selectedPath)
+  const graphPanel = useRef<HTMLElement>(null)
+  const error = graph.error instanceof ApiError && runUnavailableMessage(graph.error.status)
+    ? new Error(t(runUnavailableMessage(graph.error.status)!)) : graph.error
+  const coverageMessage = graph.data ? graphCoverageMessage(nodes.length, graph.data.complete) : null
+  const matchingNodes = nodes.filter(item => !search.trim() || item.path.toLocaleLowerCase(locale()).includes(search.trim().toLocaleLowerCase(locale())))
+  const pageSize = 15
+  const visibleNodes = matchingNodes.slice(offset, offset + pageSize)
+
   useEffect(() => {
     setOffset(0)
-    const timer = window.setTimeout(() => setQuery(search.trim()), 300)
-    return () => window.clearTimeout(timer)
   }, [search])
-  const base = '/api/documents/' + encodeURIComponent(implId)
-  const suggestions = useQuery<DocumentPage>(browse || query.length >= 2
-    ? url(base, { run: runId || null, search: query, mode: 'all', offset, limit: 15 }) : '')
-  const document = useQuery<DocumentPage>(selected
-    ? url(base, { run: runId || null, search: selected, mode: 'document', offset: 0, limit: 1 }) : '')
-  const focus = document.data?.items.find(item => item.path === selected)
-  const graphPanel = useRef<HTMLElement>(null)
+
   useEffect(() => {
     if (!focus) return
     graphPanel.current?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })
     graphPanel.current?.querySelector<HTMLElement>('h2')?.focus({ preventScroll: true })
   }, [focus?.path])
-  function open(path: string) { setSelected(path); setSearch(''); setQuery(''); setOffset(0); setBrowse(false) }
-  const searchField = <label className="results-field">{t("Имя файла или часть пути ")}<input type="search" placeholder={t("Начните вводить имя документа")} value={search} onChange={event => { setSearch(event.target.value); setBrowse(false) }} />
-      </label>
+
+  const open = useCallback((path: string) => {
+    setSelectedPath(path)
+    setSearch('')
+    setBrowse(false)
+    setOffset(0)
+  }, [])
+
   return <>
     <section className="panel results-panel document-search">
-      <div className="panel-header"><h2>{t("Выберите документ")}</h2><button type="button" className={'button ' + (browse ? 'button-dark' : 'button-light')} aria-pressed={browse} onClick={() => { setBrowse(value => !value); setOffset(0) }}>{browse ? t("Скрыть список") : t("Все файлы")}</button></div>
-
-<PagedContent header={searchField} totalPages={suggestions.data?.total != null ? Math.ceil(suggestions.data.total / 15) : undefined} index={offset / 15} busy={suggestions.loading} hasNext={suggestions.data?.nextOffset != null}
-          onBack={() => setOffset(Math.max(0, offset - 15))} onNext={() => setOffset(suggestions.data?.nextOffset ?? offset)} onPage={page => setOffset(page * 15)} >
-        {(browse || query.length >= 2) && <><Status {...suggestions} empty={suggestions.data?.items.length === 0 ? t("Документы не найдены. Попробуйте другую часть имени или пути.") : undefined} />
-        <div className="document-search-results">{suggestions.data?.items.map(item =>
-          <button className="document-search-option" key={item.path} type="button" onClick={() => open(item.path)}>
-            <File size={18} /><span><strong>{item.path.slice(item.path.lastIndexOf('/') + 1)}</strong><small>{item.path}</small></span><ArrowRight size={16} />
-          </button>)}</div>
+      <div className="panel-header"><h2>{t('Выберите документ')}</h2>
+        <button type="button" className={'button ' + (browse ? 'button-dark' : 'button-light')} aria-pressed={browse}
+          onClick={() => { setBrowse(value => !value); setOffset(0) }}>{browse ? t('Скрыть список') : t('Все файлы')}</button></div>
+      <PagedContent header={<label className="results-field">{t('Имя файла или часть пути')}
+        <input type="search" placeholder={t('Начните вводить имя документа')} value={search} onChange={event => setSearch(event.target.value)} />
+      </label>} totalPages={Math.ceil(matchingNodes.length / pageSize)} index={offset / pageSize} busy={graph.loading}
+        hasNext={offset + pageSize < matchingNodes.length} onBack={() => setOffset(Math.max(0, offset - pageSize))}
+        onNext={() => setOffset(offset + pageSize)} onPage={page => setOffset(page * pageSize)}>
+        {(browse || search.trim().length > 0) && <>
+          <Status {...graph} error={error} empty={matchingNodes.length === 0 ? t('Документы не найдены. Попробуйте другую часть имени или пути.') : undefined} />
+          <div className="document-search-results">{visibleNodes.map(item =>
+            <button className="document-search-option" key={item.path} type="button" onClick={() => open(item.path)}>
+              <File size={18} /><span><strong>{item.path.slice(item.path.lastIndexOf('/') + 1)}</strong><small>{item.path}</small></span><ArrowRight size={16} />
+            </button>)}</div>
         </>}
-        </PagedContent>
-      {!selected && !browse && query.length < 2 && <p className="empty-note">{t("Найдите документ по имени или откройте список всех файлов.")}</p>}
+      </PagedContent>
+      {!search.trim() && !browse && <p className="empty-note">{t('Найдите документ по имени или откройте список всех файлов.')}</p>}
+      {coverageMessage && <p className="graph-snapshot" role="status">{t(coverageMessage)}</p>}
     </section>
-    {selected && <section ref={graphPanel} className="panel results-panel graph-result-panel">
-      <div className="panel-header"><h2 tabIndex={-1}>{t("Связи выбранного документа")}</h2><button type="button" className="button button-light" onClick={() => setSelected('')}>{t("Снять выбор")}</button></div>
-      <Status {...document} empty={document.data?.items.length === 0 ? t("Документ не найден в выбранном сборе.") : undefined} />
-      {focus && <>
-        <ReferenceGraph key={focus.path} focus={focus} onOpen={open} />
-        {!document.data?.complete && <p className="empty-note">{t("Проверены только доступные форматы. Граф может содержать не все связи.")}</p>}
-        {!focus.needsScan && !focus.templates.some(template => template.active) && <ArchiveButton key={focus.path} implId={implId} path={focus.path} />}
+    {selectedPath && <section ref={graphPanel} className="panel results-panel graph-result-panel">
+      <div className="panel-header"><h2 tabIndex={-1}>{t('Связи выбранного документа')}</h2>
+        <button type="button" className="button button-light" onClick={() => setSelectedPath('')}>{t('Снять выбор')}</button></div>
+      <Status {...graph} error={error} empty={graph.data && !focus ? t('Документ не найден в выбранном сборе.') : undefined} />
+      {focus && graph.data && <>
+        <FileDetails focus={focus} />
+        {!graph.data.complete && <p className="empty-note">{t('Сведения о графе неполные. Показаны только связи, подтверждённые сохранёнными данными сбора.')}</p>}
+        <ReferenceGraph focus={focus} edges={graph.data.edges} onOpen={open} />
+        {!focus.needsScan && !focus.templates.some(template => template.active) &&
+          <ArchiveButton key={focus.path} implId={implId} path={focus.path} />}
       </>}
     </section>}
   </>
 }
 
-function ReferenceGraph({ focus, onOpen }: { focus: DocumentItem; onOpen: (path: string) => void }) {
-  const marker = useId()
+function ReferenceGraph({ focus, edges, onOpen }: { focus: DocumentItem; edges: GraphEdge[]; onOpen: (path: string) => void }) {
+  const marker = 'reference-arrow-' + useId().replace(/:/g, '')
   const [offset, setOffset] = useState(0)
+  const [relatedOffset, setRelatedOffset] = useState(0)
   const limit = 8
-  const incoming = focus.referencedBy.slice(offset, offset + limit)
-  const outgoing = focus.references.slice(offset, offset + limit)
-  const count = Math.max(focus.referencedBy.length, focus.references.length)
-  const related = focus.related ?? []
+  const path = focus.path
+  const allEdges = useMemo(() => uniqueGraphEdges(edges), [edges])
+  const incoming = [...new Set(allEdges.filter(edge => edge.directed && edge.toPath === path).map(edge => edge.fromPath))]
+  const outgoing = [...new Set(allEdges.filter(edge => edge.directed && edge.fromPath === path).map(edge => edge.toPath))]
+  const related = allEdges.filter(edge => !edge.directed && (edge.fromPath === path || edge.toPath === path))
+  const count = Math.max(incoming.length, outgoing.length)
+  const pageCount = Math.max(1, Math.ceil(count / limit))
+  const start = Math.min(offset, (pageCount - 1) * limit)
+  const relatedPageCount = Math.max(1, Math.ceil(related.length / limit))
+  const relatedStart = Math.min(relatedOffset, (relatedPageCount - 1) * limit)
+  const visibleIncoming = incoming.slice(start, start + limit)
+  const visibleOutgoing = outgoing.slice(start, start + limit)
+  const visibleRelated = related.slice(relatedStart, relatedStart + limit)
   const y = (index: number, total: number) => 100 * (index + .5) / total
-  const filename = (path: string) => path.slice(path.lastIndexOf('/') + 1)
-  const neighbors = (paths: string[], side: 'incoming' | 'outgoing') => paths.map((path, index) =>
-    <button key={path} type="button" title={path} aria-label={t("Открыть связи документа ") + path} style={{ top: y(index, paths.length) + '%' }}
-      className={'document-node document-node-' + side} onClick={() => onOpen(path)}>
-      <File size={15} /><span>{filename(path)}</span>
+  const filename = (value: string) => value.slice(value.lastIndexOf('/') + 1)
+  const neighbors = (paths: string[], side: 'incoming' | 'outgoing') => paths.map((neighbor, index) =>
+    <button key={neighbor} type="button" title={neighbor} aria-label={t('Открыть связи документа ') + neighbor}
+      style={{ top: y(index, paths.length) + '%' }} className={'document-node document-node-' + side} onClick={() => onOpen(neighbor)}>
+      <File size={15} /><span>{filename(neighbor)}</span>
     </button>)
   return <figure className="reference-graph">
-
-    <figcaption><span>{t("Входящие ссылки · ")}{focus.referencedBy.length}</span><span>{t("Выбранный документ")}</span><span>{t("Исходящие ссылки · ")}{focus.references.length}</span></figcaption>
-    <PagedContent totalPages={Math.ceil(count / limit)} busy={false} index={offset / limit} hasNext={offset + limit < count}
-      onBack={() => setOffset(offset - limit)} onNext={() => setOffset(offset + limit)} onPage={page => setOffset(page * limit)}>
-    <div className="reference-graph-canvas" style={{ height: Math.max(190, 60 * Math.max(incoming.length, outgoing.length)) }}>
-      <svg className="reference-graph-edges" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-        <defs><marker id={marker} markerWidth="3" markerHeight="3" refX="2" refY="1.5" orient="auto">
-          <path d="M 0 0 L 2 1.5 L 0 3" fill="none" stroke="currentColor" />
-        </marker></defs>
-        {incoming.map((path, index) => <path key={path}
-          d={`M 28 ${y(index, incoming.length)} C 33 ${y(index, incoming.length)}, 33 50, 37 50`} markerEnd={`url(#${marker})`} />)}
-        {outgoing.map((path, index) => <path key={path}
-          d={`M 63 50 C 67 50, 67 ${y(index, outgoing.length)}, 72 ${y(index, outgoing.length)}`} markerEnd={`url(#${marker})`} />)}
-      </svg>
-      <div className="graph-neighbors" data-label={t("Ссылаются на документ")}>{neighbors(incoming, 'incoming')}</div>
-      <div className="document-node document-node-focus" title={focus.path}>
-        <File size={18} /><strong>{filename(focus.path)}</strong>
-        {focus.deleteBlocked && <span className="result-badge attention">{t("Защищён")}</span>}
+    <figcaption><span>{t('Входящие ссылки · ')}{incoming.length}</span><span>{t('Выбранный документ')}</span><span>{t('Исходящие ссылки · ')}{outgoing.length}</span></figcaption>
+    <PagedContent totalPages={pageCount} busy={false} index={start / limit} hasNext={start + limit < count}
+      onBack={() => setOffset(Math.max(0, start - limit))} onNext={() => setOffset(start + limit)} onPage={page => setOffset(page * limit)}>
+      <div className="reference-graph-canvas" style={{ height: Math.max(190, 60 * Math.max(visibleIncoming.length, visibleOutgoing.length)) }}>
+        <svg className="reference-graph-edges" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <defs><marker id={marker} markerWidth="3" markerHeight="3" refX="2" refY="1.5" orient="auto"><path d="M 0 0 L 2 1.5 L 0 3" fill="none" stroke="currentColor" /></marker></defs>
+          {visibleIncoming.map((neighbor, index) => <path key={neighbor} d={`M 28 ${y(index, visibleIncoming.length)} C 33 ${y(index, visibleIncoming.length)}, 33 50, 37 50`} markerEnd={`url(#${marker})`} />)}
+          {visibleOutgoing.map((neighbor, index) => <path key={neighbor} d={`M 63 50 C 67 50, 67 ${y(index, visibleOutgoing.length)}, 72 ${y(index, visibleOutgoing.length)}`} markerEnd={`url(#${marker})`} />)}
+        </svg>
+        <div className="graph-neighbors" data-label={t('Ссылаются на документ')}>{neighbors(visibleIncoming, 'incoming')}</div>
+        <div className="document-node document-node-focus" title={path}><File size={18} /><strong>{filename(path)}</strong>
+          {focus.deleteBlocked && <span className="result-badge attention">{t('Защищён')}</span>}</div>
+        <div className="graph-neighbors" data-label={t('Документ ссылается на')}>{neighbors(visibleOutgoing, 'outgoing')}</div>
       </div>
-      <div className="graph-neighbors" data-label={t("Документ ссылается на")}>{neighbors(outgoing, 'outgoing')}</div>
-    </div>
-    <p className="reference-graph-path">{focus.path}</p>
-    {!count && <p className="empty-note">{t("В выбранном сборе прямых ссылок для этого документа не найдено.")}</p>}
     </PagedContent>
-
+    <p className="reference-graph-path">{path}</p>
+    {!count && !related.length && <p className="empty-note">{t('В выбранном сборе прямых ссылок для этого документа не найдено.')}</p>}
     <section className="related-documents">
-      <h3>{t("Косвенные связи")}</h3>
-      {related.length === 0 && <small>{t("Совпадений по содержимому не найдено.")}</small>}
-      {related.map(link => <button type="button" className="related-document" key={link.path} onClick={() => onOpen(link.path)}>
-        <File size={15} /><span><strong>{filename(link.path)}</strong><small>{link.path}</small></span>
-        <span className="result-badge">{link.kind === 'IDENTICAL_CONTENT' ? t("Точная копия")
-          : (link.kind === 'SHARED_IDENTIFIERS' ? t("Общих идентификаторов") : t("Общих фрагментов")) + ' · ' + link.sharedFragments}</span>
-      </button>)}
+      <h3>{t('Косвенные связи')}</h3>
+      <small>{t('Совпадения содержимого показывают общие данные, но сами по себе не доказывают зависимость или безопасность удаления.')}</small>
+      {related.length === 0 && <small>{t('Совпадений по содержимому не найдено.')}</small>}
+      <PagedContent totalPages={relatedPageCount} busy={false} index={relatedStart / limit} hasNext={relatedStart + limit < related.length}
+        onBack={() => setRelatedOffset(Math.max(0, relatedStart - limit))} onNext={() => setRelatedOffset(relatedStart + limit)}
+        onPage={page => setRelatedOffset(page * limit)}>
+        {visibleRelated.map(edge => {
+          const neighbor = edge.fromPath === path ? edge.toPath : edge.fromPath
+          return <article className="related-document" key={`${edge.kind}-${edge.fromPath}-${edge.toPath}`}>
+            <File size={15} /><span><strong>{filename(neighbor)}</strong><small>{neighbor}</small>
+              <span className="result-badge">{t(relationLabel(edge.kind as RelationKind, edge.sharedFragments))}</span>
+              <small>{edge.basis}</small><small>{t('Алгоритм')}: {edge.algorithm}</small>
+              {edge.evidence.map((proof, index) => <small key={`${proof.kind}-${index}`}>{t(referenceProofLabel(proof.kind))}: <code>{proof.value}</code></small>)}
+              {edge.kind === 'IDENTICAL_CONTENT' && <small>{t('Связь не означает, что файл нужно удалять.')}</small>}
+            </span><button type="button" className="button button-light" onClick={() => onOpen(neighbor)}>{t('Открыть')}</button>
+          </article>
+        })}
+      </PagedContent>
     </section>
   </figure>
 }
@@ -496,13 +680,13 @@ function ReferenceGraph({ focus, onOpen }: { focus: DocumentItem; onOpen: (path:
 export function GraphPage({ items, implId, runId, target, onImpl, onRun }: {
   items: Connection[]; implId: string; runId: string; target: string; onImpl: (id: string) => void; onRun: (id: string) => void
 }) {
-  return <><Heading title={t("Граф")} tail={t("зависимостей")} />
+  return <><Heading title={t('Граф')} tail={t('зависимостей')} />
     <section className="panel results-panel"><div className="results-toolbar">
       <ConnectionPicker items={items} value={implId} onChange={onImpl} />
       <RunPicker key={implId} implId={implId} value={runId} onChange={onRun} completedOnly latestByDefault />
     </div></section>
-    {!implId && <section className="panel results-panel"><p className="empty-note">{t("Выберите источник данных, затем найдите документ по имени или пути.")}</p></section>}
-    {implId && <DocumentGraph key={JSON.stringify([implId, runId, target])} implId={implId} runId={runId} target={target} />}
+    {!implId && <p className="empty-note">{t("Выберите файловое или S3‑подключение, чтобы открыть граф выбранного сбора.")}</p>}
+    {implId && <DependencyGraphBrowser key={JSON.stringify([implId, runId, target])} implId={implId} runId={runId} target={target} />}
   </>
 }
 

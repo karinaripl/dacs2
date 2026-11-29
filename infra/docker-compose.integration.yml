@@ -1,0 +1,328 @@
+# Isolated DACS integration environment. Start with -p dacs-mvp-int.
+services:
+  keycloak-db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${DACS_INT_KEYCLOAK_DB_PASSWORD:?Set DACS_INT_KEYCLOAK_DB_PASSWORD
+        in the shell}
+    volumes:
+    - keycloak_db_data:/var/lib/postgresql
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - pg_isready -U keycloak -d keycloak
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+    - keycloak-net
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.6
+    restart: unless-stopped
+    command: start-dev --import-realm
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${DACS_INT_KEYCLOAK_DB_PASSWORD:?Set DACS_INT_KEYCLOAK_DB_PASSWORD
+        in the shell}
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: ${DACS_INT_KEYCLOAK_ADMIN_PASSWORD:?Set DACS_INT_KEYCLOAK_ADMIN_PASSWORD
+        in the shell}
+      DACS_HOME_URL: ${DACS_HOME_URL:-http://localhost:18765/}
+      KC_HOSTNAME: http://keycloak:8080
+      KC_HOSTNAME_STRICT: 'false'
+      KC_HTTP_ENABLED: 'true'
+      KC_HEALTH_ENABLED: 'true'
+      KC_MANAGEMENT_PORT: '9000'
+      KC_HTTP_MANAGEMENT_SCHEME: http
+    volumes:
+    - ./keycloak/integration-import:/opt/keycloak/data/import:ro
+    ports:
+    - 127.0.0.1:8080:8080
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - 'exec 3<>/dev/tcp/localhost/9000 && echo -e ''GET /health/ready HTTP/1.1\r\nHost:
+        localhost\r\nConnection: close\r\n\r\n'' >&3 && cat <&3 | grep -q ''200 OK'''
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    networks:
+    - keycloak-net
+  gateway:
+    build:
+      context: ../gateway
+      dockerfile: deploy/Dockerfile
+    environment:
+      KEYCLOAK_SCHEME: http
+      KEYCLOAK_PORT: '8080'
+      SPRING_SECURITY_OAUTH2_CLIENT_REGISTRATION_KEYCLOAK_CLIENT_SECRET: ${DACS_INT_OAUTH_CLIENT_SECRET:?Set
+        DACS_INT_OAUTH_CLIENT_SECRET in the shell}
+      CORE_BASE_URL: http://core:8082
+      FRONTEND_BASE_URL: http://frontend:8080
+      SPRING_SECURITY_OAUTH2_CLIENT_PROVIDER_KEYCLOAK_AUTHORIZATION_URI: http://keycloak:8080/realms/DACS/protocol/openid-connect/auth
+    ports:
+    - 127.0.0.1:18765:8765
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    networks:
+    - keycloak-net
+  frontend:
+    build:
+      context: ../dacs-frontend
+    networks:
+    - keycloak-net
+  core-db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: core
+      POSTGRES_USER: core
+      POSTGRES_PASSWORD: ${DACS_INT_CORE_DB_PASSWORD:?Set DACS_INT_CORE_DB_PASSWORD
+        in the shell}
+    volumes:
+    - core_db_data:/var/lib/postgresql
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - pg_isready -U core -d core
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+    - keycloak-net
+  core:
+    build:
+      context: ../core
+      dockerfile: deploy/Dockerfile
+    environment:
+      APP_FILESYSTEM_SOURCE_ROOT: /data/filesystem
+      APP_FILESYSTEM_ARCHIVE_ROOT: /data/filesystem-archive
+      MANAGEMENT_HEALTH_REDIS_ENABLED: 'false'
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-dacs-qwen3}
+      OLLAMA_CONTEXT_TOKENS: ${OLLAMA_CONTEXT_TOKENS:-8192}
+      OLLAMA_MAX_OUTPUT_TOKENS: ${OLLAMA_MAX_OUTPUT_TOKENS:-1024}
+      SPRING_DATASOURCE_URL: jdbc:postgresql://core-db:5432/core
+      SPRING_DATASOURCE_USERNAME: core
+      SPRING_DATASOURCE_PASSWORD: ${DACS_INT_CORE_DB_PASSWORD:?Set DACS_INT_CORE_DB_PASSWORD
+        in the shell}
+      DB_HOST: core-db
+      DB_PORT: '5432'
+      DB_NAME: core
+      DB_USERNAME: core
+      DB_PASSWORD: ${DACS_INT_CORE_DB_PASSWORD:?Set DACS_INT_CORE_DB_PASSWORD in the
+        shell}
+      KEYCLOAK_SCHEME: http
+      KEYCLOAK_PORT: '8080'
+    ports:
+    - 127.0.0.1:18082:8082
+    volumes:
+    - type: bind
+      source: ${DACS_FILESYSTEM_DIRECTORY:-/Users/vvf/DACS-files}
+      target: /data/filesystem
+      read_only: true
+    - filesystem_archive_data:/data/filesystem-archive
+    depends_on:
+      core-db:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+    - keycloak-net
+  agents:
+    build:
+      context: ../agents
+      dockerfile: deploy/Dockerfile
+    ports:
+    - 127.0.0.1:18083:8083
+    environment:
+      AGENTS_FILESYSTEM_ROOT: /data/filesystem
+      AGENTS_PII_ENABLED: ${AGENTS_PII_ENABLED:-true}
+      AGENTS_PII_CHUNK_OVERLAP_CHARS: ${AGENTS_PII_CHUNK_OVERLAP_CHARS:-256}
+      AGENTS_PII_MAX_SCAN_BYTES: ${AGENTS_PII_MAX_SCAN_BYTES:-104857600}
+      AGENTS_PII_ENABLED_DETECTORS: ${AGENTS_PII_ENABLED_DETECTORS:-EMAIL,PHONE_RU,SNILS,INN_12,PASSPORT_RU}
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health,metrics
+    volumes:
+    - type: bind
+      source: ${DACS_FILESYSTEM_DIRECTORY:-/Users/vvf/DACS-files}
+      target: /data/filesystem
+      read_only: true
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - wget --no-verbose --tries=1 --spider http://localhost:8083/actuator/health
+        || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+    - keycloak-net
+  kafka:
+    image: apache/kafka:3.9.0
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+    - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092
+        >/dev/null 2>&1 || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+    networks:
+    - keycloak-net
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    environment:
+      OLLAMA_FLASH_ATTENTION: '1'
+      OLLAMA_KV_CACHE_TYPE: q8_0
+      OLLAMA_NUM_PARALLEL: '1'
+    ports:
+    - 127.0.0.1:11436:11434
+    volumes:
+    - ollama_data:/root/.ollama
+    healthcheck:
+      test:
+      - CMD
+      - ollama
+      - list
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+    - keycloak-net
+  ollama-init:
+    image: ollama/ollama:latest
+    restart: on-failure:3
+    entrypoint:
+    - /bin/sh
+    - -ec
+    command:
+    - "if [ \"$$OLLAMA_MODEL\" = dacs-qwen3 ]; then\n  ollama show qwen3:4b-instruct-2507-q4_K_M\
+      \ >/dev/null 2>&1 || ollama pull qwen3:4b-instruct-2507-q4_K_M\n  ollama create\
+      \ \"$$OLLAMA_MODEL\" -f /dacs/Modelfile\nelse\n  ollama show \"$$OLLAMA_MODEL\"\
+      \ >/dev/null 2>&1 || ollama pull \"$$OLLAMA_MODEL\"\nfi\nif [ \"$$OLLAMA_PREWARM\"\
+      \ = 1 ]; then\n  exec ollama run \"$$OLLAMA_MODEL\" \"\"\nfi\n"
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-dacs-qwen3}
+    volumes:
+    - ./ollama/Modelfile:/dacs/Modelfile:ro
+    depends_on:
+      ollama:
+        condition: service_healthy
+    networks:
+    - keycloak-net
+    profiles:
+    - model-setup
+  minio:
+    build: ./minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${DACS_INT_MINIO_ROOT_USER:?Set DACS_INT_MINIO_ROOT_USER in
+        the shell}
+      MINIO_ROOT_PASSWORD: ${DACS_INT_MINIO_ROOT_PASSWORD:?Set DACS_INT_MINIO_ROOT_PASSWORD
+        in the shell}
+    ports:
+    - 127.0.0.1:19100:9000
+    - 127.0.0.1:19101:9001
+    volumes:
+    - minio_data:/data
+    healthcheck:
+      test:
+      - CMD
+      - wget
+      - -q
+      - -O
+      - /dev/null
+      - http://127.0.0.1:9000/minio/health/ready
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+    - keycloak-net
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    restart: unless-stopped
+    ports:
+    - 127.0.0.1:18180:8080
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local-kraft
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      DYNAMIC_CONFIG_ENABLED: 'true'
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - wget --no-verbose --tries=1 --spider http://localhost:8080/actuator/health
+        || exit 1
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+    - keycloak-net
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test:
+      - CMD
+      - redis-cli
+      - ping
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks:
+    - keycloak-net
+volumes:
+  keycloak_db_data: null
+  core_db_data: null
+  filesystem_archive_data: null
+  kafka_data: null
+  minio_data: null
+  ollama_data: null
+networks:
+  keycloak-net:
+    driver: bridge

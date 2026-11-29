@@ -42,6 +42,7 @@ class DocumentScannerTest {
 
         var evidence = scanner.finish("etag");
         assertThat(evidence.references()).contains("../docs/appendix.pdf", "budget.csv");
+        assertThat(evidence.explicitLinks()).containsExactly("../docs/appendix.pdf");
         assertThat(evidence.evaluatedRules()).containsExactlyInAnyOrder(contract, invoice);
         assertThat(evidence.matchingRules()).containsExactly(contract);
         assertThat(evidence.complete()).isTrue();
@@ -88,6 +89,16 @@ class DocumentScannerTest {
         var evidence = scanner.finish("etag");
         assertThat(evidence.complete()).isTrue();
         assertThat(evidence.references()).containsExactly("s3://docs/contracts/contract.pdf");
+        assertThat(evidence.explicitLinks()).containsExactly("s3://docs/contracts/contract.pdf");
+    }
+
+    @Test
+    void marksUnsupportedFilesAsIncompleteInsteadOfClaimingNoLinksWereFound() {
+        var evidence = new DocumentScanner("bin", "application/octet-stream", Map.of()).finish("etag");
+
+        assertThat(evidence.text()).isFalse();
+        assertThat(evidence.complete()).isFalse();
+        assertThat(evidence.references()).isEmpty();
     }
 
     @Test

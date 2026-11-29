@@ -281,3 +281,18 @@ dialog.recommendation-detail::backdrop { background: #19241580; backdrop-filter:
   .recommendation-statuses { display: flex; }
   .view-tabs button { padding: 10px; font-size: 13px; }
 }
+
+.graph-snapshot { color: #66715c; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.graph-file-details { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(230px, 1fr); gap: 12px; margin: 13px 0; }
+.graph-detail-section { min-width: 0; padding: 13px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+.graph-detail-section h3, .graph-evidence h3, .related-documents h3 { margin: 0 0 9px; font: 750 13px 'Manrope', sans-serif; color: #30372a; }
+.graph-detail-section p { margin: 6px 0; font-size: 12px; line-height: 1.45; }
+.graph-detail-section .result-details { grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); margin: 0; }
+.graph-technical-details { margin-top: 9px; color: #596450; font-size: 11px; overflow-wrap: anywhere; }
+.graph-technical-details summary { cursor: pointer; font-weight: 700; }
+.graph-technical-details code, .graph-preferred-note code { overflow-wrap: anywhere; }
+.graph-preferred-note { padding: 8px; border-left: 3px solid #8ba75a; background: #f5f8ef; }
+.related-documents { margin-top: 13px; }
+@media (max-width: 700px) {
+  .graph-file-details { grid-template-columns: minmax(0, 1fr); }
+}

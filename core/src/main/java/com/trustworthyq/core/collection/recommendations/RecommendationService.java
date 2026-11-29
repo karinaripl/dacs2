@@ -636,7 +636,8 @@ public class RecommendationService {
                     modified(), assessment.s(), assessment.b(),
                     assessment.status(), assessment.usageReason(), candidate.analysis().usage(), assessment.signals(),
                     assessment.piiStatus(), retentionStatus(), candidate.constraints().orElse(null),
-                    role, reason, eligibility, restrictions, archiveId, dependencyAnalysis());
+                    role, reason, eligibility, restrictions, archiveId, dependencyAnalysis(),
+                    assessment.evidence() == null ? null : assessment.evidence().trace());
         }
     }
 
