@@ -143,7 +143,7 @@ class FileStorageCollector implements SourceCollector {
         int dot = name.lastIndexOf('.');
         String extension = dot > 0 && dot < name.length() - 1 ? name.substring(dot + 1) : "";
         String contentType = Files.probeContentType(path);
-        var scanner = new DocumentScanner(extension, contentType, contentRules);
+        var scanner = new DocumentScanner(extension, contentType, contentRules, root);
         var detector = piiProperties.enabled()
                 ? new PiiDetector(piiProperties, extension, contentType) : null;
         try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {

@@ -1,6 +1,6 @@
 export type RelationKind = 'IDENTICAL_CONTENT' | 'SHARED_FRAGMENTS' | 'SHARED_IDENTIFIERS'
 export type RelationFilter = 'ALL' | 'DOCUMENT_REFERENCE' | RelationKind
-export type GraphEdgeKind = 'DOCUMENT_REFERENCE' | RelationKind
+export type GraphEdgeKind = 'DOCUMENT_REFERENCE' | 'REFERENCE_SOURCE_UNKNOWN' | RelationKind
 export type GraphNodeInput = { path: string }
 export type GraphEvidence = { value: string; kind: string }
 export type GraphEdgeInput = {
@@ -53,7 +53,8 @@ export function uniqueGraphEdges(edges: GraphEdgeInput[], knownPaths?: Set<strin
 }
 
 export function graphEdgesForFilter(edges: GraphEdge[], filter: RelationFilter): GraphEdge[] {
-  return filter === 'ALL' ? edges : edges.filter(edge => edge.kind === filter)
+  return filter === 'ALL' ? edges : edges.filter(edge => edge.kind === filter
+    || filter === 'DOCUMENT_REFERENCE' && edge.kind === 'REFERENCE_SOURCE_UNKNOWN')
 }
 
 export function selectGraphPath(paths: Set<string>, requested: string, current: string): string {
@@ -77,7 +78,7 @@ export function graphCoverageMessage(nodeCount: number, complete: boolean): stri
   if (!nodeCount) return complete
     ? 'В выбранном завершённом сборе нет файлов для графа.'
     : 'В сборе нет доступных файлов графа; сведения о связях неполные.'
-  return complete ? null : 'Сведения о графе неполные. Показаны только связи, подтверждённые сохранёнными данными сбора.'
+  return complete ? null : 'Сведения о графе неполные. Показаны связи, доступные в сохранённых данных сбора.'
 }
 
 export function layoutGraph(nodes: GraphNodeInput[], sourceEdges: GraphEdgeInput[]): GraphLayout {

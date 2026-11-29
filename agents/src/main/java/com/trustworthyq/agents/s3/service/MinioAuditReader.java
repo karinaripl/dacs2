@@ -12,6 +12,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
@@ -25,6 +26,7 @@ import java.util.Map;
 @Component
 class MinioAuditReader {
     private static final int MAX_EVENT_EVIDENCE_IDS = 16;
+    static final String SCANNER_USER_AGENT = "DACS-Collection-Scanner";
     private final JsonMapper json;
 
     MinioAuditReader(JsonMapper json) {
@@ -37,22 +39,34 @@ class MinioAuditReader {
         }
 
         var log = config.auditLog();
+        var digest = log.syntheticJournalSha256() == null ? null : sha256();
         try (var body = client.getObject(request -> request.bucket(log.bucket()).key(log.key()));
-             var lines = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8))) {
-            return parse(lines, config);
+             var lines = new BufferedReader(new InputStreamReader(
+                     digest == null ? body : new DigestInputStream(body, digest), StandardCharsets.UTF_8.newDecoder()))) {
+            return parse(lines, config, digest);
         } catch (RuntimeException | IOException exception) {
             return result(Map.of(), config, "INCOMPLETE", "AUDIT_LOG_UNAVAILABLE");
         }
     }
 
     AuditReadResult parse(BufferedReader lines, S3SourceConfig config) throws IOException {
+        return parse(lines, config, null);
+    }
+
+    private AuditReadResult parse(BufferedReader lines, S3SourceConfig config, MessageDigest digest) {
         Map<String, ReadCount> counts = new HashMap<>();
         boolean invalid = false;
+        boolean synthetic = false;
+        boolean otherEvents = false;
+        var log = config.auditLog();
         String line;
         while (true) {
             try {
                 line = lines.readLine();
             } catch (IOException exception) {
+                if (synthetic || log.syntheticJournalSha256() != null) {
+                    return result(Map.of(), config, "INVALID", "AUDIT_SYNTHETIC_NOT_VALIDATED");
+                }
                 return invalid
                         ? result(counts, config, "INVALID", "AUDIT_EVENTS_INVALID")
                         : result(counts, config, "INCOMPLETE", "AUDIT_STREAM_INTERRUPTED");
@@ -60,12 +74,37 @@ class MinioAuditReader {
             if (line == null) break;
             if (line.isBlank()) continue;
             try {
-                if (!addRead(counts, json.readTree(line), config, line)) invalid = true;
+                var event = json.readTree(line);
+                if (event.path("synthetic").isBoolean() && event.path("synthetic").asBoolean()) {
+                    synthetic = true;
+                    if (log.syntheticJournalSha256() != null) {
+                        Instant timestamp = parseInstant(event.path("time"));
+                        invalid |= timestamp == null || timestamp.isBefore(log.coverageStart())
+                                || timestamp.isAfter(log.coverageEnd());
+                    }
+                } else {
+                    otherEvents = true;
+                }
+                if (!addRead(counts, event, config, line)) invalid = true;
             } catch (RuntimeException exception) {
                 invalid = true;
             }
         }
+        if (synthetic || log.syntheticJournalSha256() != null) {
+            if (log.syntheticJournalSha256() == null) {
+                return result(Map.of(), config, "INVALID", "AUDIT_SYNTHETIC_NOT_ENABLED");
+            }
+            if (invalid || !synthetic || otherEvents || digest == null
+                    || !log.syntheticJournalSha256().equals(HexFormat.of().formatHex(digest.digest()))) {
+                return result(Map.of(), config, "INVALID", "AUDIT_SYNTHETIC_NOT_VALIDATED");
+            }
+            return result(counts, config, "SYNTHETIC", "AUDIT_SYNTHETIC_JOURNAL_PINNED",
+                    "sha256:" + log.syntheticJournalSha256());
+        }
         if (invalid) return result(counts, config, "INVALID", "AUDIT_EVENTS_INVALID");
+        if (Boolean.TRUE.equals(log.partial())) {
+            return result(counts, config, "INCOMPLETE", "AUDIT_PARTIAL_HISTORY");
+        }
         if (config.auditLog().coverageStart() == null || config.auditLog().coverageEnd() == null) {
             return result(counts, config, "INCOMPLETE", "AUDIT_COVERAGE_NOT_DECLARED");
         }
@@ -86,9 +125,7 @@ class MinioAuditReader {
         String key = api.path("object").asString("");
         String bucket = api.path("bucket").asString("");
         if (key.isBlank() || bucket.isBlank()) return false;
-        String configuredAccessKey = config.accessKey();
-        if (isScannerRequest(event) || configuredAccessKey != null && !configuredAccessKey.isBlank()
-                && configuredAccessKey.equals(event.path("accessKey").asString(""))) return true;
+        if (isScannerRequest(event)) return true;
         if (status < 200 || status >= 300 || !config.bucket().equals(bucket) || !key.startsWith(config.prefix())) {
             return true;
         }
@@ -106,9 +143,12 @@ class MinioAuditReader {
     }
 
     private static String eventEvidenceId(String rawLine) {
+        return "sha256:" + HexFormat.of().formatHex(sha256().digest(rawLine.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static MessageDigest sha256() {
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(rawLine.getBytes(StandardCharsets.UTF_8));
-            return "sha256:" + HexFormat.of().formatHex(digest);
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 is required by the Java runtime", impossible);
         }
@@ -151,29 +191,43 @@ class MinioAuditReader {
     private static boolean containsScannerAgent(JsonNode value) {
         if (value.isArray()) {
             for (JsonNode item : value) {
-                if (item.asString("").contains("DACS-Collection-Scanner")) return true;
+                if (containsScannerAgent(item)) return true;
             }
             return false;
         }
-        return value.asString("").contains("DACS-Collection-Scanner");
+        String agent = value.asString("");
+        return agent.equals(SCANNER_USER_AGENT) || agent.startsWith(SCANNER_USER_AGENT + " ");
     }
 
     private static AuditReadResult result(Map<String, ReadCount> counts, S3SourceConfig config,
                                           String quality, String reason) {
+        return result(counts, config, quality, reason, null);
+    }
+
+    private static AuditReadResult result(Map<String, ReadCount> counts, S3SourceConfig config,
+                                          String quality, String reason, String coverageEvidenceId) {
         var start = config.auditLog().coverageStart();
         var end = config.auditLog().coverageEnd();
         Map<String, ObjectMetadata.AccessStatistics> statistics = new HashMap<>();
         counts.forEach((key, count) -> statistics.put(key, new ObjectMetadata.AccessStatistics(
                 count.reads(), count.lastReadTime(), start, end, quality, reason,
-                count.evidenceIds(), count.lastReadEvidenceId(), count.evidenceIdsTruncated())));
-        return new AuditReadResult(Map.copyOf(statistics), quality, reason);
+                count.evidenceIds(), count.lastReadEvidenceId(), count.evidenceIdsTruncated(), coverageEvidenceId)));
+        return new AuditReadResult(Map.copyOf(statistics), quality, reason, coverageEvidenceId);
     }
 
-    record AuditReadResult(Map<String, ObjectMetadata.AccessStatistics> byKey, String quality, String reason) {
+    record AuditReadResult(Map<String, ObjectMetadata.AccessStatistics> byKey, String quality, String reason,
+                           String coverageEvidenceId) {
+        AuditReadResult(Map<String, ObjectMetadata.AccessStatistics> byKey, String quality, String reason) {
+            this(byKey, quality, reason, null);
+        }
+
         ObjectMetadata.AccessStatistics forKey(String key, S3SourceConfig config) {
-            return byKey.getOrDefault(key, new ObjectMetadata.AccessStatistics(0, null,
+            var statistics = byKey.get(key);
+            if (statistics != null) return statistics;
+            return new ObjectMetadata.AccessStatistics(0, null,
                     config.auditLog() == null ? null : config.auditLog().coverageStart(),
-                    config.auditLog() == null ? null : config.auditLog().coverageEnd(), quality, reason));
+                    config.auditLog() == null ? null : config.auditLog().coverageEnd(), quality, reason,
+                    List.of(), null, false, coverageEvidenceId);
         }
     }
 

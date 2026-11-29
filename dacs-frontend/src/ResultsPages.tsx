@@ -433,6 +433,7 @@ function FileDetails({ focus }: { focus: DocumentItem }) {
   }
   const qualityLabels: Record<string, string> = {
     VERIFIED: t('подтверждён'), INCOMPLETE: t('неполон'), INVALID: t('недостоверен'), NOT_PROVIDED: t('не предоставлен'),
+    SYNTHETIC: t('синтетический, проверен для демонстрационного сценария'),
   }
   const confidenceLabels: Record<string, string> = {
     CONFIRMED: t('подтверждён'), INFERRED: t('выведен из данных'), MISSING: t('отсутствует'),
@@ -443,6 +444,7 @@ function FileDetails({ focus }: { focus: DocumentItem }) {
     MODIFICATION_TIME_UNKNOWN: t('источник не предоставил дату изменения'),
     FILE_SIZE_UNKNOWN: t('источник не предоставил размер файла'),
     AUDIT_LOG_NOT_PROVIDED: t('журнал обращений не предоставлен'),
+    AUDIT_QUALITY_SYNTHETIC: t('оценка относится к демонстрационному сценарию'),
     AUDIT_QUALITY_NOT_PROVIDED: t('качество журнала не определено'),
     AUDIT_COVERAGE_NOT_DECLARED: t('период покрытия журнала не указан'),
     AUDIT_LOG_UNAVAILABLE: t('журнал обращений недоступен'),
@@ -602,7 +604,7 @@ function DependencyGraphBrowser({ implId, runId, target }: { implId: string; run
       <Status {...graph} error={error} empty={graph.data && !focus ? t('Документ не найден в выбранном сборе.') : undefined} />
       {focus && graph.data && <>
         <FileDetails focus={focus} />
-        {!graph.data.complete && <p className="empty-note">{t('Сведения о графе неполные. Показаны только связи, подтверждённые сохранёнными данными сбора.')}</p>}
+        {!graph.data.complete && <p className="empty-note">{t('Сведения о графе неполные. Показаны связи, доступные в сохранённых данных сбора.')}</p>}
         <ReferenceGraph focus={focus} edges={graph.data.edges} onOpen={open} />
         {!focus.needsScan && !focus.templates.some(template => template.active) &&
           <ArchiveButton key={focus.path} implId={implId} path={focus.path} />}
@@ -618,8 +620,10 @@ function ReferenceGraph({ focus, edges, onOpen }: { focus: DocumentItem; edges: 
   const limit = 8
   const path = focus.path
   const allEdges = useMemo(() => uniqueGraphEdges(edges), [edges])
-  const incoming = [...new Set(allEdges.filter(edge => edge.directed && edge.toPath === path).map(edge => edge.fromPath))]
-  const outgoing = [...new Set(allEdges.filter(edge => edge.directed && edge.fromPath === path).map(edge => edge.toPath))]
+  const incoming = allEdges.filter(edge => edge.directed && edge.toPath === path)
+  const outgoing = allEdges.filter(edge => edge.directed && edge.fromPath === path)
+  const unknownLabel = t('Связь с неизвестным происхождением')
+  const hasUnknown = [...incoming, ...outgoing].some(edge => edge.kind === 'REFERENCE_SOURCE_UNKNOWN')
   const related = allEdges.filter(edge => !edge.directed && (edge.fromPath === path || edge.toPath === path))
   const count = Math.max(incoming.length, outgoing.length)
   const pageCount = Math.max(1, Math.ceil(count / limit))
@@ -631,11 +635,15 @@ function ReferenceGraph({ focus, edges, onOpen }: { focus: DocumentItem; edges: 
   const visibleRelated = related.slice(relatedStart, relatedStart + limit)
   const y = (index: number, total: number) => 100 * (index + .5) / total
   const filename = (value: string) => value.slice(value.lastIndexOf('/') + 1)
-  const neighbors = (paths: string[], side: 'incoming' | 'outgoing') => paths.map((neighbor, index) =>
-    <button key={neighbor} type="button" title={neighbor} aria-label={t('Открыть связи документа ') + neighbor}
-      style={{ top: y(index, paths.length) + '%' }} className={'document-node document-node-' + side} onClick={() => onOpen(neighbor)}>
+  const neighbors = (links: GraphEdge[], side: 'incoming' | 'outgoing') => links.map((edge, index) => {
+    const neighbor = side === 'incoming' ? edge.fromPath : edge.toPath
+    const description = edge.kind === 'REFERENCE_SOURCE_UNKNOWN' ? neighbor + ' · ' + unknownLabel : neighbor
+    return <button key={neighbor} type="button" title={description} aria-label={t('Открыть связи документа ') + description}
+      style={{ top: y(index, links.length) + '%' }} className={'document-node document-node-' + side} onClick={() => onOpen(neighbor)}>
       <File size={15} /><span>{filename(neighbor)}</span>
-    </button>)
+      {edge.kind === 'REFERENCE_SOURCE_UNKNOWN' && <strong aria-hidden="true">?</strong>}
+    </button>
+  })
   return <figure className="reference-graph">
     <figcaption><span>{t('Входящие ссылки · ')}{incoming.length}</span><span>{t('Выбранный документ')}</span><span>{t('Исходящие ссылки · ')}{outgoing.length}</span></figcaption>
     <PagedContent totalPages={pageCount} busy={false} index={start / limit} hasNext={start + limit < count}
@@ -643,8 +651,8 @@ function ReferenceGraph({ focus, edges, onOpen }: { focus: DocumentItem; edges: 
       <div className="reference-graph-canvas" style={{ height: Math.max(190, 60 * Math.max(visibleIncoming.length, visibleOutgoing.length)) }}>
         <svg className="reference-graph-edges" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
           <defs><marker id={marker} markerWidth="3" markerHeight="3" refX="2" refY="1.5" orient="auto"><path d="M 0 0 L 2 1.5 L 0 3" fill="none" stroke="currentColor" /></marker></defs>
-          {visibleIncoming.map((neighbor, index) => <path key={neighbor} d={`M 28 ${y(index, visibleIncoming.length)} C 33 ${y(index, visibleIncoming.length)}, 33 50, 37 50`} markerEnd={`url(#${marker})`} />)}
-          {visibleOutgoing.map((neighbor, index) => <path key={neighbor} d={`M 63 50 C 67 50, 67 ${y(index, visibleOutgoing.length)}, 72 ${y(index, visibleOutgoing.length)}`} markerEnd={`url(#${marker})`} />)}
+          {visibleIncoming.map((edge, index) => <path key={edge.fromPath} d={`M 28 ${y(index, visibleIncoming.length)} C 33 ${y(index, visibleIncoming.length)}, 33 50, 37 50`} strokeDasharray={edge.kind === 'REFERENCE_SOURCE_UNKNOWN' ? '2 2' : undefined} markerEnd={`url(#${marker})`} />)}
+          {visibleOutgoing.map((edge, index) => <path key={edge.toPath} d={`M 63 50 C 67 50, 67 ${y(index, visibleOutgoing.length)}, 72 ${y(index, visibleOutgoing.length)}`} strokeDasharray={edge.kind === 'REFERENCE_SOURCE_UNKNOWN' ? '2 2' : undefined} markerEnd={`url(#${marker})`} />)}
         </svg>
         <div className="graph-neighbors" data-label={t('Ссылаются на документ')}>{neighbors(visibleIncoming, 'incoming')}</div>
         <div className="document-node document-node-focus" title={path}><File size={18} /><strong>{filename(path)}</strong>
@@ -652,6 +660,7 @@ function ReferenceGraph({ focus, edges, onOpen }: { focus: DocumentItem; edges: 
         <div className="graph-neighbors" data-label={t('Документ ссылается на')}>{neighbors(visibleOutgoing, 'outgoing')}</div>
       </div>
     </PagedContent>
+    {hasUnknown && <small>{t('Связи с неизвестным происхождением обозначены пунктиром и знаком «?».')}</small>}
     <p className="reference-graph-path">{path}</p>
     {!count && !related.length && <p className="empty-note">{t('В выбранном сборе прямых ссылок для этого документа не найдено.')}</p>}
     <section className="related-documents">

@@ -33,6 +33,7 @@ export const restrictionLabels: Record<string, string> = {
   get DEPENDENCY() { return t("Удаление затрагивает связанные документы") },
   get GRAPH_INCOMPLETE() { return t("Сведения о зависимостях неполные") },
   get RECENT_AUDIT_READ() { return t("Журнал подтверждает недавнее чтение") },
+  get SYNTHETIC_AUDIT() { return t("Демонстрационный журнал не допускает исполнение рекомендации") },
   get RECENT_FILESYSTEM_ACCESS_HINT() { return t("Время доступа по метаданным файловой системы. Источник обращения неизвестен") },
   get RETENTION_UNKNOWN() { return t("Не определена применимая политика хранения") },
   get RESCAN_REQUIRED() { return t("Нужен новый сбор для проверки шаблонов") },
@@ -68,6 +69,9 @@ export const checkLabels = {
   get RESCAN_DOCUMENTS() { return t("Выполнить новый сбор для проверки шаблонов") },
 }
 export const usageLabels: Record<string, string> = {
+  get AUDIT_PARTIAL_HISTORY() { return t("Источник предоставил только часть истории обращений") },
+  get AUDIT_SYNTHETIC_NOT_ENABLED() { return t("Демонстрационный журнал не включён для подключения") },
+  get AUDIT_SYNTHETIC_NOT_VALIDATED() { return t("Не удалось проверить демонстрационный журнал") },
   get RECENT_READ() { return t("Журнал подтверждает недавнее чтение") },
   get NO_READS_OVER_UNUSED_WINDOW() { return t("Подтверждённый период без чтений превышает порог устаревания") },
   get NO_READS_OVER_COOLING_WINDOW() { return t("Подтверждённый период без чтений указывает на снижение активности") },

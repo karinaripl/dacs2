@@ -6,10 +6,6 @@ import com.trustworthyq.core.chat.enums.MessageRole;
 import com.trustworthyq.core.collection.scoring.AgingCalculator.ResponseState;
 import com.trustworthyq.core.collection.scoring.AgingCalculator.Signal;
 import com.trustworthyq.core.collection.recommendations.Recommendation;
-import com.trustworthyq.core.collection.recommendations.Recommendation.Detail;
-import com.trustworthyq.core.collection.recommendations.Recommendation.ObjectFacts;
-import com.trustworthyq.core.collection.recommendations.Recommendation.Role;
-import com.trustworthyq.core.collection.recommendations.Recommendation.Restriction;
 import com.trustworthyq.core.collection.recommendations.Recommendation.Sort;
 import com.trustworthyq.core.collection.recommendations.Recommendation.Type;
 import com.trustworthyq.core.collection.recommendations.RecommendationDecision.Status;
@@ -38,7 +34,6 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -54,6 +49,8 @@ public class OllamaChatServiceImpl implements OllamaChatService {
             Не раскрывай содержимое документов, секреты, ключи доступа и сведения других владельцев или других сборов.
             Используй только результаты инструментов, относящиеся к текущему прикреплённому сбору. Не пытайся получать данные вне его области.
             Разделяй подтверждённые факты, предположения и неизвестные значения. Не выдавай предположение за результат анализа.
+            Качество аудита SYNTHETIC означает демонстрационный сценарий. Его события и оценки не подтверждают реальную эксплуатацию и не разрешают операции над файлами.
+            REFERENCE_SOURCE_UNKNOWN обозначает разрешённую связь старого сбора с неизвестным происхождением. Не называй её подтверждённой ссылкой.
             Перед ответом сверяй каждое число, имя, путь, статус и причину с результатом инструмента; если подтверждения нет, пометь это как неизвестное или не сообщай.
             Если два источника противоречат друг другу, перечисли оба значения и их источники, не выбирая одно без правила приоритета.
             Если инструмент завершился ошибкой или исследование остановлено по лимиту, прямо укажи, что проверить данные не удалось или проверка неполная.
@@ -99,6 +96,8 @@ public class OllamaChatServiceImpl implements OllamaChatService {
             """;
     private static final String COMPARISON_POLICY = """
             Ты исследуешь только выбранный завершённый сбор владельца запроса. Не раскрывай содержимое файлов, данные другого пользователя или другого сбора. Не выдумывай факты, числа и причины. Разделяй подтверждённые сведения и вывод; если доказательства недостаточны или противоречат друг другу, прямо укажи это или задай уточняющий вопрос.
+            При качестве аудита SYNTHETIC сравнивай оценки только как результаты демонстрационного сценария.
+            REFERENCE_SOURCE_UNKNOWN обозначает связь с неизвестным происхождением. Только DOCUMENT_LINK подтверждает явную ссылку.
             """;
     private final ChatClient chatClient;
     private final CollectionService collections;
@@ -141,20 +140,24 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                         ? new AssistantMessage(message.content()) : new UserMessage(message.content()))
                 .toList();
 
-        var structured = structuredSummary(prompt, ownerId, requestId);
+        if (requestId == null && prompt != null && ResearchPlanner.recommendationIntent(prompt) != null
+                && containsAny(prompt.toLowerCase(Locale.ROOT), "файл", "документ", "сбор", "эти данн", "collection")) {
+            return Flux.just("Выберите источник и завершённый сбор в чате, чтобы я мог ответить по его данным.");
+        }
+        var plan = ResearchPlanner.plan(prompt, history, requestId != null);
+        var structured = structuredSummary(plan.intent(), prompt, history, ownerId, requestId);
         if (structured != null) {
             return structured.flux().timeout(Duration.ofMinutes(1))
                     .onErrorMap(error -> !(error instanceof ResponseStatusException),
                             error -> new ResponseStatusException(HttpStatus.BAD_GATEWAY,
-                                    "Не удалось прочитать сводку выбранного сбора", error));
+                                    "Не удалось прочитать данные выбранного сбора", error));
         }
 
-        var plan = ResearchPlanner.plan(prompt, history, requestId != null);
         Flux<String> source;
         if (requestId != null) {
             boolean aggregateCollection = plan.intent() == ResearchPlanner.Intent.COLLECTION
                     && ResearchPlanner.isAggregateCollectionRequest(prompt, requestId != null);
-            if (aggregateCollection) {
+            if (aggregateCollection || plan.intent() == ResearchPlanner.Intent.SCORE_LIMITATIONS) {
                 var summaryTools = new ScoringTools(ownerId, requestId, recommendations,
                         answerVerifier.newLedger(), ResearchPlanner.MAX_TOOL_CALLS, false);
                 source = Flux.concat(Flux.just("Формирую проверенный сводный анализ сбора…\n"),
@@ -177,41 +180,6 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                                         error -> new ResponseStatusException(HttpStatus.BAD_GATEWAY,
                                                 "Не удалось получить граф связей выбранного сбора", error))
                                 .flux());
-            } else if (plan.intent() == ResearchPlanner.Intent.DUPLICATES) {
-                var duplicateLedger = answerVerifier.newLedger();
-                source = Flux.concat(Flux.just("Проверяю группы точных и потенциально похожих документов…\n"),
-                        Mono.fromCallable(() -> recommendations.duplicateFindings(ownerId, requestId)
-                                        .block(Duration.ofSeconds(14)))
-                                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-                                .timeout(Duration.ofSeconds(15))
-                                .flatMap(findings -> {
-                                    duplicateLedger.record("getDuplicateFindings", findings);
-                                    var evidence = duplicateLedger.snapshot();
-                                    String fallback = answerVerifier.renderDuplicateAnalysis(evidence);
-                                    String modelPrompt = answerVerifier.duplicateAnalysisPrompt(prompt, evidence);
-                                    var llmCalls = new java.util.concurrent.atomic.AtomicInteger();
-                                    return Mono.fromCallable(() -> {
-                                                llmCalls.incrementAndGet();
-                                                return chatClient.prompt()
-                                                        .system("Ты аналитик DACS. Ответь на русском языке в структурированном Markdown. Покажи число групп и документы. Объясни разницу между совпадением SHA-256 и общими текстовыми отпечатками. Обоснуй рекомендации Core и ограничения. Не предлагай безусловное удаление. Используй только переданные доказательства, не раскрывай JSON и не выдумывай факты.")
-                                                        .options(options()).user(modelPrompt).call().content();
-                                            })
-                                            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-                                            .timeout(Duration.ofSeconds(30))
-                                            .map(draft -> answerVerifier.isValidDuplicateAnalysis(draft, evidence)
-                                                    ? answerVerifier.appendDuplicateModelSummary(fallback, draft) : fallback)
-                                            .onErrorReturn(fallback)
-                                            .doOnNext(answer -> log.info(
-                                                    "Duplicate analysis requestId={} llmCalls={} fallback={}",
-                                                    requestId, llmCalls.get(), answer.equals(fallback)));
-                                })
-                                .onErrorResume(error -> {
-                                    String fallback = answerVerifier.renderDuplicateAnalysis(duplicateLedger.snapshot());
-                                    log.info("Duplicate analysis requestId={} llmCalls=0 fallback=true evidenceError={}",
-                                            requestId, error.getClass().getSimpleName());
-                                    return Mono.just(fallback);
-                                })
-                                .flux());
             } else if (plan.intent() == ResearchPlanner.Intent.DEPENDENCIES
                     && ResearchPlanner.documentReference(prompt) != null) {
                 var dependencyLedger = answerVerifier.newLedger();
@@ -227,13 +195,13 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                                 .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                                 .timeout(Duration.ofSeconds(15))
                                 .flatMap(evidence -> {
-                                    String fallback = answerVerifier.renderDependencyAnalysis(evidence);
+                                    String fallback = answerVerifier.renderDependencyAnalysis(evidence, ResearchPlanner.answerFocus(prompt));
                                     String modelPrompt = answerVerifier.dependencyAnalysisPrompt(prompt, evidence);
                                     var llmCalls = new java.util.concurrent.atomic.AtomicInteger();
                                     return Mono.fromCallable(() -> {
                                                 llmCalls.incrementAndGet();
                                                 return chatClient.prompt()
-                                                        .system("Ты аналитик DACS. Кратко объясни связи выбранного документа по переданной компактной сводке. Различай явные ссылки, точные копии, общие идентификаторы и текстовые совпадения; направление указывай только для явных ссылок. Объясни возможные последствия архивирования осторожно и только по входящим зависимостям. Укажи ограничения полноты. Ответь по-русски в Markdown, не выводи JSON, не добавляй непереданные имена или числа.")
+                                                        .system("Кратко объясни связи документа по переданной сводке. Различай явные ссылки и связи неизвестного происхождения. Укажи направление и ограничения полноты. Ответь по-русски, опираясь на полученные факты.")
                                                         .options(options().numPredict(96)).user(modelPrompt).call().content();
                                             })
                                             .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
@@ -247,7 +215,7 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                                                     requestId, llmCalls.get(), answer.equals(fallback)));
                                 })
                                 .onErrorResume(error -> {
-                                    String fallback = answerVerifier.renderDependencyAnalysis(dependencyLedger.snapshot());
+                                    String fallback = answerVerifier.renderDependencyAnalysis(dependencyLedger.snapshot(), ResearchPlanner.answerFocus(prompt));
                                     log.info("Dependency analysis requestId={} llmCalls=0 fallback=true evidenceError={}",
                                             requestId, error.getClass().getSimpleName());
                                     return Mono.just(fallback);
@@ -367,45 +335,57 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                         error -> new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Ollama request failed", error));
     }
 
-    private Mono<String> structuredSummary(String prompt, UUID ownerId, UUID requestId) {
-        if (requestId == null || prompt == null) return null;
-        String text = prompt.toLowerCase(Locale.ROOT);
-        boolean immediateDeletionQuestion = asksImmediateDeletionQuestion(text);
-        if (wantsSpecificResults(text) && !immediateDeletionQuestion) return null;
-        boolean piiQuestion = containsAny(text, "персональн", "пдн", "пии", "pii", "снилс", "инн", "паспорт");
-        boolean recommendationQuestion = containsAny(text, "рекомендац", "удал", "архив", "оптимиз", "что можно сделать");
-        boolean overviewQuestion = containsAny(text, "сводк", "обзор", "проанализируй сбор", "анализ сбора", "кратко проанализ");
-        if (overviewQuestion && !piiQuestion && !recommendationQuestion) return null;
-        if (!overviewQuestion && piiQuestion && containsAny(text, "удал", "хранени", "запрет", "сохранить")) return null;
-        if (!piiQuestion && !recommendationQuestion && !overviewQuestion) return null;
-
-        boolean includeRecommendations = recommendationQuestion || overviewQuestion;
-        boolean includePii = piiQuestion || overviewQuestion;
-        Mono<Optional<Recommendation.Page>> recommendationPage = includeRecommendations
-                ? recommendations.page(ownerId, requestId, Status.PENDING, null, Sort.SIGNIFICANCE, 0,
-                                immediateDeletionQuestion ? 100 : 8)
-                        .map(Optional::of)
-                : Mono.just(Optional.empty());
-        Mono<Optional<PiiResults.Summary>> pii = includePii
-                ? piiResults.summary(ownerId, requestId).map(Optional::of)
-                : Mono.just(Optional.empty());
-        return Mono.zip(recommendationPage, pii).flatMap(result -> {
-            if (immediateDeletionQuestion && result.getT1().isPresent()) {
-                return appendDeletionCandidates(ownerId, requestId, result.getT1().get());
+    private Mono<String> structuredSummary(ResearchPlanner.Intent intent, String prompt, List<MessageResponse> history,
+                                           UUID ownerId, UUID requestId) {
+        if (requestId == null) return null;
+        var focus = ResearchPlanner.answerFocus(prompt);
+        if (intent == ResearchPlanner.Intent.RECOMMENDATION_FILE) {
+            var references = ResearchPlanner.recommendationReferences(prompt, history);
+            if (references.size() != 1) {
+                return Mono.just("Уточните имя или путь файла из выбранного сбора, чтобы я мог проверить основания и ограничения.");
             }
-            StringBuilder answer = new StringBuilder();
-            result.getT1().ifPresent(page -> appendRecommendationSummary(answer, page));
-            result.getT2().ifPresent(summary -> appendPiiSummary(answer, summary));
-            String formatted = answer.toString().strip();
-            if (!includePii || result.getT2().isEmpty()) return Mono.just(formatted);
-            var summary = result.getT2().get();
-            long findings = summary.byStatus().getOrDefault("DETECTED", 0L)
-                    + summary.byStatus().getOrDefault("REVIEW_REQUIRED", 0L)
-                    + summary.byStatus().getOrDefault("PARTIAL", 0L);
-            if (findings == 0) return Mono.just(formatted);
-            return piiResults.files(ownerId, requestId, Filter.FINDINGS, null, 0, 5)
-                    .map(page -> appendPiiExamples(formatted, page));
-        });
+            var type = ResearchPlanner.fileRecommendationType(prompt);
+            var fileFocus = references.getFirst().contains("/") && !focus.paths()
+                    ? new ResearchPlanner.AnswerFocus(focus.fullList(), true, focus.hashes(), focus.executionOnly()) : focus;
+            return collections.fileEvidence(ownerId, requestId, references.getFirst())
+                    .flatMap(file -> recommendations.researchFindings(ownerId, requestId, Set.of(), file.metadata().path())
+                            .map(findings -> answerVerifier.renderRecommendationFile(file, findings, type, fileFocus))
+                            .onErrorResume(error -> Mono.just(answerVerifier.renderRecommendationFile(file, null, type, fileFocus))))
+                    .onErrorResume(CollectionService.DocumentLookupException.class, error -> Mono.just(error.getReason()));
+        }
+        if (intent == ResearchPlanner.Intent.PII) {
+            return piiResults.summary(ownerId, requestId).flatMap(summary -> {
+                var answer = new StringBuilder();
+                appendPiiSummary(answer, summary);
+                String formatted = answer.toString().strip();
+                long findings = summary.byStatus().getOrDefault("DETECTED", 0L)
+                        + summary.byStatus().getOrDefault("REVIEW_REQUIRED", 0L)
+                        + summary.byStatus().getOrDefault("PARTIAL", 0L);
+                if (findings == 0) return Mono.just(formatted);
+                return piiResults.files(ownerId, requestId, Filter.FINDINGS, null, 0, 5)
+                        .map(page -> appendPiiExamples(formatted, page))
+                        .onErrorReturn(formatted + "\n\nНе удалось получить примеры файлов с находками.");
+            });
+        }
+        var savingsTypes = intent == ResearchPlanner.Intent.SAVINGS ? ResearchPlanner.savingsTypes(prompt) : Set.<Type>of();
+        boolean temporary = ResearchPlanner.temporaryScope(prompt) && (intent == ResearchPlanner.Intent.DELETE
+                || savingsTypes.contains(Type.DELETE));
+        var types = switch (intent) {
+            case DELETE -> Set.of(Type.DELETE, Type.REVIEW_REQUIRED);
+            case ARCHIVE -> Set.of(Type.ARCHIVE, Type.REVIEW_REQUIRED);
+            case DUPLICATES -> Set.of(Type.REMOVE_DUPLICATES);
+            case SAVINGS -> savingsTypes;
+            case OPTIMIZATION -> Set.<Type>of();
+            default -> null;
+        };
+        if (types == null) return null;
+        return recommendations.researchFindings(ownerId, requestId, types, null)
+                .map(findings -> answerVerifier.renderRecommendationResearch(intent, findings, savingsTypes, temporary, focus))
+                .onErrorResume(error -> {
+                    log.warn("Recommendation research unavailable requestId={} intent={} failure={}",
+                            requestId, intent, error.getClass().getSimpleName());
+                    return Mono.just("Не удалось получить рекомендации Core для выбранного сбора. Повторите запрос, чтобы проверить список и ограничения.");
+                });
     }
 
     private String verifiedFallback(ResearchPlanner.Intent intent, String prompt, List<ResearchEvidenceLedger.Entry> evidence) {
@@ -418,142 +398,13 @@ public class OllamaChatServiceImpl implements OllamaChatService {
             return intent == ResearchPlanner.Intent.COLLECTION && ResearchPlanner.isAggregateCollectionRequest(prompt)
                     ? answerVerifier.renderCollectionAnalysis(evidence) : null;
         }
-        if (hasTool.test("getDependencyResearch")) return answerVerifier.renderDependencyAnalysis(evidence);
-        if (hasTool.test("getDuplicateFindings")) return answerVerifier.renderDuplicateAnalysis(evidence);
+        if (hasTool.test("getDependencyResearch")) return answerVerifier.renderDependencyAnalysis(evidence, ResearchPlanner.answerFocus(prompt));
         if (hasTool.test("getFileEvidence")) return answerVerifier.renderFileAnalysis(evidence);
         return null;
     }
 
-    private Mono<String> appendDeletionCandidates(UUID ownerId, UUID requestId, Recommendation.Page page) {
-        return recommendations.page(ownerId, requestId, Status.APPROVED, null, Sort.SIGNIFICANCE, 0, 100)
-                .flatMap(approved -> {
-                    List<Recommendation> examples = java.util.stream.Stream.concat(approved.items().stream(), page.items().stream())
-                            .filter(card -> card.type() == Type.DELETE || card.type() == Type.REMOVE_DUPLICATES)
-                            .limit(5).toList();
-                    return Flux.fromIterable(examples)
-                            .concatMap(card -> recommendations.detail(ownerId, requestId, card.id()))
-                            .collectList()
-                            .map(details -> formatDeletionCandidates(page, approved, details));
-                });
-    }
-
-    private static String formatDeletionCandidates(Recommendation.Page pending, Recommendation.Page approved,
-                                                   List<Detail> details) {
-        long deletes = pending.summary().byType().getOrDefault(Type.DELETE, 0L)
-                + approved.summary().byType().getOrDefault(Type.DELETE, 0L);
-        long duplicates = pending.summary().byType().getOrDefault(Type.REMOVE_DUPLICATES, 0L)
-                + approved.summary().byType().getOrDefault(Type.REMOVE_DUPLICATES, 0L);
-        long total = deletes + duplicates;
-        StringBuilder answer = new StringBuilder("Этот ответ основан на результатах сбора. В рекомендациях — ")
-                .append(total).append(' ').append(plural(total, "карточка кандидата", "карточки кандидатов", "карточек кандидатов"))
-                .append(": ").append(deletes).append(' ')
-                .append(plural(deletes, "отдельная рекомендация на устранение", "отдельные рекомендации на устранение",
-                        "отдельных рекомендаций на устранение"))
-                .append(" и ").append(duplicates).append(' ')
-                .append(plural(duplicates, "группа точных дубликатов", "группы точных дубликатов", "групп точных дубликатов"))
-                .append('.');
-        for (Detail detail : details) {
-            Recommendation card = detail.recommendation();
-            answer.append("\n\n").append(card.title()).append(':');
-            answer.append(card.status() == Status.APPROVED ? " Согласие сохранено." : " Ожидает решения.");
-            List<ObjectFacts> files = detail.objects().stream()
-                    .filter(file -> file.role() == Role.KEEP || file.role() == Role.REMOVAL_CANDIDATE)
-                    .limit(12).toList();
-            for (ObjectFacts file : files) {
-                answer.append("\n• ").append(file.path()).append(" — ")
-                        .append(file.role() == Role.KEEP ? "оставить" : "кандидат на устранение избыточности");
-            }
-            List<Restriction> reasons = java.util.stream.Stream.of(card.execution().prohibitions(),
-                            card.execution().checks(), card.execution().unsupported())
-                    .flatMap(List::stream).distinct().toList();
-            if (!reasons.isEmpty()) answer.append("\nОграничения: ")
-                    .append(String.join(", ", deletionRestrictionLabels(reasons))).append('.');
-        }
-        if (total > details.size()) answer.append("\nПоказаны первые ").append(details.size())
-                .append(" карточек; остальные доступны в очереди рекомендаций.");
-        Long potential = addKnown(pending.summary().potentialSavingsBytes(), approved.summary().potentialSavingsBytes());
-        Long executable = addKnown(pending.summary().executableSavingsBytes(), approved.summary().executableSavingsBytes());
-        answer.append("\nПотенциальная экономия: ")
-                .append(potential == null ? "нельзя оценить" : bytes(potential))
-                .append(". Технически исполнимая экономия: ")
-                .append(executable == null ? "нельзя оценить" : bytes(executable))
-                .append(". Этот ответ не запускает удаление; согласие с рекомендацией не запускает операцию.");
-        return answer.toString();
-    }
-
-    private static Long addKnown(Long first, Long second) {
-        return first == null || second == null ? null : first + second;
-    }
-
-    private static String plural(long count, String one, String few, String many) {
-        long lastTwo = count % 100;
-        if (lastTwo >= 11 && lastTwo <= 14) return many;
-        return switch ((int) (count % 10)) {
-            case 1 -> one;
-            case 2, 3, 4 -> few;
-            default -> many;
-        };
-    }
-
-    private static List<String> deletionRestrictionLabels(List<Restriction> restrictions) {
-        return restrictions.stream().map(value -> switch (value) {
-            case RETENTION_ACTIVE -> "действует срок хранения";
-            case DEPENDENCY -> "обнаружена зависимость от файла";
-            case GRAPH_INCOMPLETE -> "граф зависимостей неполный";
-            case RECENT_AUDIT_READ -> "журнал подтверждает недавнее чтение";
-            case RECENT_FILESYSTEM_ACCESS_HINT -> "есть предварительный признак недавнего доступа";
-            case RETENTION_UNKNOWN -> "не определена применимая политика хранения";
-            case RESCAN_REQUIRED -> "нужен повторный сбор для проверки условий хранения";
-            case HISTORICAL_RUN -> "выбран исторический сбор";
-            case ARCHIVE_RECORD_REQUIRED -> "нужно подтвердить запись архивной копии";
-            case SOURCE_VERSION_UNVERIFIED -> "версия исходного файла не подтверждена";
-            case VERSIONED_SOURCE -> "хранилище может сохранять предыдущие версии";
-            case ARCHIVE_DESTINATION_REQUIRED -> "не настроено отдельное место для архива";
-            case SOURCE_SCOPE_CHANGED -> "объект больше не входит в настройки источника";
-            case RETENTION_DATE_UNVERIFIED -> "дата окончания хранения не подтверждена";
-            case ARCHIVE_COPY_LIMIT -> "размер превышает ограничение архивной операции";
-            case SOURCE_DELETE_UNSUPPORTED -> "удаление через DACS для источника не поддерживается";
-            case SOURCE_ARCHIVE_UNSUPPORTED -> "архивирование через DACS для источника не поддерживается";
-        }).distinct().toList();
-    }
-
     static boolean asksImmediateDeletionQuestion(String text) {
-        String normalized = text.toLowerCase(Locale.ROOT);
-        if (containsAny(normalized, "второй экземпляр", "первый экземпляр", "этот файл", "эту копию")) return false;
-        boolean deletion = containsAny(normalized, "удал", "устранить", "устранени");
-        return deletion && (containsAny(normalized, "прямо сейчас", "что можно", "можно ли",
-                "какие файлы", "какие именно файлы") || normalized.contains("какие") && normalized.contains("файл"));
-    }
-
-    private static void appendRecommendationSummary(StringBuilder answer, Recommendation.Page page) {
-        if (!answer.isEmpty()) answer.append("\n\n");
-        var summary = page.summary();
-        answer.append("По выбранному завершённому сбору ожидают решения ").append(summary.total())
-                .append(" рекомендаций");
-        List<String> types = summary.byType().entrySet().stream()
-                .filter(entry -> entry.getKey() != Type.KEEP && entry.getValue() > 0)
-                .map(entry -> typeLabel(entry.getKey()) + " — " + entry.getValue())
-                .toList();
-        if (types.isEmpty()) answer.append("; новых рекомендаций нет.");
-        else answer.append(":\n• ").append(String.join("\n• ", types)).append('.');
-
-        long deleteCards = summary.byType().getOrDefault(Type.DELETE, 0L);
-        answer.append("\nОтдельных рекомендаций типа «удалить»: ").append(deleteCards).append('.');
-        answer.append(" Этот ответ не запускает удаление. Согласие с рекомендацией фиксирует только решение.");
-        if (summary.executableSavingsBytes() != null) {
-            answer.append(" По этому снимку технически исполнимая экономия — ")
-                    .append(bytes(summary.executableSavingsBytes())).append('.');
-        }
-        if (summary.unsupported() > 0) {
-            answer.append(" У ").append(summary.unsupported())
-                    .append(" рекомендаций операция через этот источник не поддерживается.");
-        }
-        if (summary.potentialSavingsBytes() != null) {
-            answer.append(" Потенциальная экономия по очереди — ").append(bytes(summary.potentialSavingsBytes()))
-                    .append("; это расчётная оценка, не подтверждённая экономия.");
-        } else {
-            answer.append(" Потенциальную экономию нельзя точно оценить по имеющимся размерам.");
-        }
+        return ResearchPlanner.recommendationIntent(text) == ResearchPlanner.Intent.DELETE;
     }
 
     private static void appendPiiSummary(StringBuilder answer, PiiResults.Summary summary) {
@@ -587,17 +438,6 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                 String.join(", ", file.categories().stream().map(ScoringTools::categoryLabel).toList()))
                 .collect(java.util.stream.Collectors.joining("\n• ", "\nПримеры путей и категорий:\n• ", ""));
         return answer + examples;
-    }
-
-    private static String typeLabel(Type type) {
-        return switch (type) {
-            case REMOVE_DUPLICATES -> "проверка точных дубликатов";
-            case ARCHIVE -> "предложение архивирования";
-            case DELETE -> "кандидаты на устранение";
-            case REVIEW_SIMILAR_FILES -> "проверка похожих документов";
-            case REVIEW_REQUIRED -> "требуется дополнительная проверка";
-            case KEEP -> "сохранить";
-        };
     }
 
     private static boolean containsAny(String text, String... values) {

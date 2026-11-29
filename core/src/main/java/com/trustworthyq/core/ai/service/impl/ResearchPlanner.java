@@ -8,6 +8,7 @@ import java.util.regex.Pattern;
 
 import com.trustworthyq.core.chat.dto.MessageResponse;
 import com.trustworthyq.core.chat.enums.MessageRole;
+import com.trustworthyq.core.collection.recommendations.Recommendation.Type;
 
 /** Deterministic intent hints and execution limits for one LLM research turn. */
 public final class ResearchPlanner {
@@ -30,6 +31,23 @@ public final class ResearchPlanner {
                 .map(value -> value.toLowerCase(Locale.ROOT))
                 .anyMatch(value -> containsAny(value, "сбор", "коллекци", "collection", "набора данных"));
         if (!collectionContext) return plan(prompt);
+
+        Intent recommendation = recommendationIntent(prompt);
+        if (recommendation == null && history != null && containsAny(text, "а какие", "какие именно", "покажи список",
+                "перечисли их", "покажи их", "полный список", "весь список", "перечисли все")) {
+            for (var turn : history.reversed()) {
+                if (turn.role() != MessageRole.USER) continue;
+                var previous = recommendationIntent(turn.content());
+                if (previous == Intent.DELETE || previous == Intent.ARCHIVE || previous == Intent.DUPLICATES) {
+                    recommendation = previous;
+                }
+                break;
+            }
+        }
+        if (recommendation != null) {
+            return plan(recommendation, prompt, "получить доказательства выбранного сбора",
+                    "объяснить только запрошенный тип рекомендации и ограничения исполнения");
+        }
 
         if (containsAny(text, "дубликат", "копи") && documentReferences(prompt).isEmpty()) {
             return plan(Intent.DUPLICATES, "по сбору " + prompt,
@@ -152,12 +170,103 @@ public final class ResearchPlanner {
         return documentReferences(prompt).stream().findFirst().orElse(null);
     }
 
+    static Intent recommendationIntent(String prompt) {
+        String text = prompt == null ? "" : prompt.toLowerCase(Locale.ROOT);
+        var named = documentReferences(prompt);
+        boolean delete = containsAny(text, "удал", "устран", "delet", "remov");
+        boolean archive = containsAny(text, "архив", "archiv");
+        boolean duplicates = containsAny(text, "дубликат", "duplicate", "лишние копии", "точные копии");
+        boolean specific = !named.isEmpty() || refersToPreviousFile(text)
+                || containsAny(text, "почему нельзя удалить файл", "почему нельзя удалить документ");
+        boolean evidence = containsAny(text, "почему", "основан", "скор", "оценк", "хранен", "ограничен", "нельзя", "истори", "аудит");
+        boolean related = containsAny(text, "связ", "ссыл", "зависим", "граф", "relationship");
+        if (named.size() > 1 && containsAny(text, "сравн", "похож", "верси", "compare")) return null;
+        if (specific && (delete || archive || duplicates || evidence || refersToPreviousFile(text))
+                && (!related || delete || archive)) return Intent.RECOMMENDATION_FILE;
+        if (related || named.size() > 1) return null;
+        if (containsAny(text, "эконом", "освободить", "сколько места", "сколько байт", "disk space", "savings")) {
+            return Intent.SAVINGS;
+        }
+        if ((containsAny(text, "персональн", "пдн", "пии", "pii", "снилс", "паспорт")
+                || text.matches("(?sU).*\\bинн\\b.*"))
+                && !delete && !archive) return Intent.PII;
+        if (delete && !duplicates) return Intent.DELETE;
+        if (archive) return Intent.ARCHIVE;
+        if (duplicates && !specific) return Intent.DUPLICATES;
+        if (!specific && containsAny(text, "рекомендац", "оптимиз", "что можно сделать", "что делать",
+                "что мне", "с чего начать", "what should i do")) return Intent.OPTIMIZATION;
+        if (!specific && containsAny(text, "скор", "почему не рассчит")) return Intent.SCORE_LIMITATIONS;
+        return null;
+    }
+
+    private static boolean refersToPreviousFile(String text) {
+        return containsAny(text, "этот файл", "этого файла", "этот документ", "этого документа", "эту копию",
+                "этот экземпляр", "первый экземпляр", "второй экземпляр", "его нельзя", "его удалить", "его архив",
+                "почему его", "this file");
+    }
+
+    static List<String> recommendationReferences(String prompt, List<MessageResponse> history) {
+        var current = documentReferences(prompt).stream().distinct().toList();
+        if (!current.isEmpty() || history == null || prompt == null) return current;
+        for (var turn : history.reversed()) {
+            if (turn.content() != null && turn.content().startsWith("**Файл:**")) {
+                return documentReferences(turn.content().lines().findFirst().orElse("")).stream().distinct().toList();
+            }
+            var references = documentReferences(turn.content()).stream().distinct().toList();
+            if (!references.isEmpty()) return references;
+        }
+        return List.of();
+    }
+
+    static Type fileRecommendationType(String prompt) {
+        var text = prompt.toLowerCase(Locale.ROOT);
+        if (containsAny(text, "удал", "устран", "delet", "remov")) {
+            return Type.DELETE;
+        }
+        if (containsAny(text, "архив", "archiv")) return Type.ARCHIVE;
+        if (containsAny(text, "дубликат", "duplicate", "точные копии")) {
+            return Type.REMOVE_DUPLICATES;
+        }
+        return null;
+    }
+
+    static boolean temporaryScope(String prompt) {
+        return prompt != null && containsAny(prompt.toLowerCase(Locale.ROOT), "временн", "temporary", ".tmp", ".temp");
+    }
+
+    static java.util.Set<Type> savingsTypes(String prompt) {
+        String text = prompt.toLowerCase(Locale.ROOT);
+        var types = java.util.EnumSet.noneOf(Type.class);
+        boolean duplicates = containsAny(text, "дубликат", "избыточн", "duplicate", "лишних коп");
+        if (duplicates) types.add(Type.REMOVE_DUPLICATES);
+        if (temporaryScope(prompt) || !duplicates && containsAny(text, "удал", "устран", "delet", "remov")) {
+            types.add(Type.DELETE);
+        }
+        if (containsAny(text, "архив", "archiv")) types.add(Type.ARCHIVE);
+        return types;
+    }
+
+    static AnswerFocus answerFocus(String prompt) {
+        String text = prompt == null ? "" : prompt.toLowerCase(Locale.ROOT);
+        return new AnswerFocus(containsAny(text, "полный список", "весь список", "без сокращений", "все кандидаты",
+                        "перечисли все", "покажи все ", "все файлы поимённо", "full list"),
+                containsAny(text, "полны", "путь", "пути", "path")
+                        || documentReferences(prompt).stream().anyMatch(path -> path.contains("/")),
+                containsAny(text, "sha-256", "sha256", "хеш", "хэш", "контрольная сумма", "контрольную сумму"),
+                containsAny(text, "нельзя", "запрещ", "запрет", "прямо сейчас", "что мешает", "блокир"));
+    }
+
+    record AnswerFocus(boolean fullList, boolean paths, boolean hashes, boolean executionOnly) {}
+
     public static List<String> documentReferences(String prompt) {
         if (prompt == null) return List.of();
-        Matcher matcher = Pattern.compile("(?iu)(?:[\\p{L}\\p{N}_.-]+/)*[\\p{L}\\p{N}_.-]+\\.(?:pdf|docx?|xlsx?|pptx?|txt|csv|json|xml|md)\\b")
+        String extensions = "(?:pdf|docx?|xlsx?|pptx?|txt|csv|json|xml|md|tmp|temp)";
+        Matcher matcher = Pattern.compile("(?iu)[`\"«]([^`\"»\\r\\n]+\\." + extensions + ")[`\"»]"
+                + "|(?:(?:s3://|file:///|[a-z]:[/\\\\])?(?:[\\p{L}\\p{N}_.%+-]+[/\\\\])*)"
+                + "[\\p{L}\\p{N}_.%+-]+\\." + extensions + "\\b")
                 .matcher(prompt);
         List<String> references = new java.util.ArrayList<>();
-        while (matcher.find()) references.add(matcher.group().replace('\\', '/'));
+        while (matcher.find()) references.add((matcher.group(1) == null ? matcher.group() : matcher.group(1)).replace('\\', '/'));
         return List.copyOf(references);
     }
 
@@ -173,7 +282,8 @@ public final class ResearchPlanner {
         return false;
     }
 
-    public enum Intent { COLLECTION, COLLECTION_RELATIONSHIPS, DOCUMENT, DOCUMENT_ANALYSIS, DUPLICATES, USAGE_HISTORY, DEPENDENCIES, COMPARISON, RETENTION }
+    public enum Intent { COLLECTION, COLLECTION_RELATIONSHIPS, DOCUMENT, DOCUMENT_ANALYSIS, DUPLICATES, USAGE_HISTORY,
+        DEPENDENCIES, COMPARISON, RETENTION, DELETE, ARCHIVE, RECOMMENDATION_FILE, SAVINGS, OPTIMIZATION, PII, SCORE_LIMITATIONS }
 
     public record Plan(Intent intent, List<String> steps, List<ResearchSkillCatalog.Skill> skills) {
         public Plan {

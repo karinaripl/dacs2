@@ -3,7 +3,10 @@ package com.trustworthyq.agents.collection.service;
 import com.trustworthyq.agents.collection.dto.DocumentEvidence;
 
 import java.io.ByteArrayOutputStream;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.HexFormat;
 import java.util.Locale;
@@ -15,6 +18,7 @@ import java.util.regex.Pattern;
 
 public final class DocumentScanner {
     private static final int MAX_TEXT_BYTES = 1024 * 1024;
+    private static final int MAX_UNTYPED_TEXT_BYTES = 64 * 1024;
     private static final int MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
     private static final int MAX_REFERENCES = 2000;
     private static final int MAX_FINGERPRINTS = 128;
@@ -33,13 +37,22 @@ public final class DocumentScanner {
     private enum Format { TEXT, PDF, OFFICE, UNSUPPORTED }
 
     private final Format format;
+    private final boolean probeUntypedText;
+    private final Path filesystemRoot;
     private final Map<UUID, String> terms;
     private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     private boolean truncated;
     private DocumentText parsedDocument;
 
     public DocumentScanner(String extension, String contentType, Map<UUID, String> terms) {
+        this(extension, contentType, terms, null);
+    }
+
+    DocumentScanner(String extension, String contentType, Map<UUID, String> terms, Path filesystemRoot) {
         String type = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
+        String mediaType = type.split(";", 2)[0].strip();
+        this.probeUntypedText = mediaType.isEmpty() || mediaType.equals("application/octet-stream")
+                || mediaType.equals("binary/octet-stream");
         this.format = switch (extension.toLowerCase(Locale.ROOT)) {
             case "pdf" -> Format.PDF;
             case "docx", "xlsx", "pptx", "docm", "xlsm", "pptm" -> Format.OFFICE;
@@ -49,27 +62,34 @@ public final class DocumentScanner {
                     ? Format.TEXT : Format.UNSUPPORTED;
         };
         this.terms = terms;
+        this.filesystemRoot = filesystemRoot;
     }
 
     void feed(byte[] buffer, int length) {
-        if (format != Format.UNSUPPORTED) {
-            int limit = format == Format.TEXT ? MAX_TEXT_BYTES : MAX_DOCUMENT_BYTES;
-            int count = Math.min(length, limit - bytes.size());
-            bytes.write(buffer, 0, count);
-            truncated |= count < length;
-        }
+        if (format == Format.UNSUPPORTED && !probeUntypedText) return;
+        int limit = switch (format) {
+            case TEXT -> MAX_TEXT_BYTES;
+            case PDF, OFFICE -> MAX_DOCUMENT_BYTES;
+            case UNSUPPORTED -> MAX_UNTYPED_TEXT_BYTES;
+        };
+        int count = Math.min(length, limit - bytes.size());
+        bytes.write(buffer, 0, count);
+        truncated |= count < length;
     }
 
     public DocumentEvidence finish(String eTag) {
-        if (format == Format.UNSUPPORTED) {
-            return new DocumentEvidence(Set.of(), terms.keySet(), Set.of(), false, false, eTag, Set.of(), Set.of());
-        }
+        boolean untyped = format == Format.UNSUPPORTED;
         var document = switch (format) {
             case PDF -> truncated ? new DocumentText("", Set.of(), false) : DocumentText.pdf(bytes.toByteArray());
             case OFFICE -> truncated ? new DocumentText("", Set.of(), false) : DocumentText.office(bytes.toByteArray());
             case TEXT -> plainText();
-            case UNSUPPORTED -> throw new IllegalStateException("Unsupported document format");
+            case UNSUPPORTED -> truncated || bytes.size() == 0
+                    ? new DocumentText("", Set.of(), false) : plainText();
         };
+        if (untyped && !document.complete()) {
+            return new DocumentEvidence(Set.of(), Set.of(), Set.of(), false, false, eTag, Set.of(), Set.of(), false);
+        }
+        boolean contentRulesComplete = !truncated && document.complete();
         parsedDocument = document;
         String content = document.content();
         String folded = content.toLowerCase(Locale.ROOT);
@@ -90,8 +110,10 @@ public final class DocumentScanner {
                 break;
             }
         }
-        return new DocumentEvidence(references, terms.keySet(), matches, !truncated && document.complete(), true, eTag,
-                fingerprints(folded), explicitLinks);
+        // For an untyped stream, a decoded term or explicit link is useful evidence.
+        // Decoding alone does not establish complete dependency coverage.
+        return new DocumentEvidence(references, terms.keySet(), matches, !untyped && !truncated && document.complete(),
+                !untyped, eTag, untyped ? Set.of() : fingerprints(folded), explicitLinks, contentRulesComplete);
     }
 
     public boolean usesExtractedText() {
@@ -155,24 +177,58 @@ public final class DocumentScanner {
                 || (value[0] == (byte) 0xfe && value[1] == (byte) 0xff))
                 ? StandardCharsets.UTF_16 : StandardCharsets.UTF_8;
         try {
-            return new DocumentText(charset.newDecoder().decode(java.nio.ByteBuffer.wrap(value)).toString(), Set.of(), true);
+            String content = charset.newDecoder().decode(java.nio.ByteBuffer.wrap(value)).toString();
+            if (content.codePoints().anyMatch(DocumentScanner::notPlainText)) {
+                return new DocumentText("", Set.of(), false);
+            }
+            String header = (content.startsWith("\uFEFF") ? content.substring(1) : content).stripLeading();
+            if (header.startsWith("%PDF-") || header.startsWith("%!PS") || header.startsWith("{\\rtf")) {
+                return new DocumentText("", Set.of(), false);
+            }
+            return new DocumentText(content, Set.of(), true);
         } catch (java.nio.charset.CharacterCodingException exception) {
             return new DocumentText(new String(value, charset), Set.of(), false);
         }
     }
 
-    private static void addReference(Set<String> references, Set<String> explicitLinks, String value, boolean explicitLink) {
+    private static boolean notPlainText(int character) {
+        return (Character.isISOControl(character) && character != '\t' && character != '\r' && character != '\n')
+                || character == 0xfffd || character == 0xfffe || character == 0xffff;
+    }
+
+    private void addReference(Set<String> references, Set<String> explicitLinks, String value, boolean explicitLink) {
         String path = normalizeReference(value);
         if (path == null) return;
         references.add(path);
         if (explicitLink) explicitLinks.add(path);
     }
 
-    private static String normalizeReference(String value) {
+    private String normalizeReference(String value) {
         if (value == null) return null;
         String path = value.split("[?#]", 2)[0].strip();
-        if (path.isEmpty() || path.length() > 2048 || path.startsWith("//")
-                || path.indexOf(':') >= 0 && !path.startsWith("s3://") && !path.startsWith("file:///")) return null;
+        if (path.isEmpty() || path.length() > 2048 || path.startsWith("//")) return null;
+        if (filesystemRoot != null && (path.startsWith("/") || path.startsWith("\\")
+                || path.regionMatches(true, 0, "file:", 0, 5)
+                || path.length() >= 3 && path.charAt(1) == ':' && (path.charAt(2) == '/' || path.charAt(2) == '\\'))) {
+            return localAbsoluteReference(path);
+        }
+        if (path.indexOf(':') >= 0 && !path.startsWith("s3://") && !path.startsWith("file:///")) return null;
         return path;
+    }
+
+    private String localAbsoluteReference(String value) {
+        if (value.startsWith("//") || value.startsWith("\\\\")) return null;
+        try {
+            Path target = value.regionMatches(true, 0, "file:", 0, 5)
+                    ? Path.of(URI.create(value.replace(" ", "%20").replace('\\', '/')))
+                    : filesystemRoot.getFileSystem().getPath(value);
+            target = target.normalize();
+            if (!target.isAbsolute() || !target.startsWith(filesystemRoot) || target.equals(filesystemRoot)) return null;
+            String relative = filesystemRoot.relativize(target).toString()
+                    .replace(filesystemRoot.getFileSystem().getSeparator(), "/");
+            return "file://" + new URI(null, null, "/" + relative, null).getRawPath();
+        } catch (IllegalArgumentException | URISyntaxException ignored) {
+            return null;
+        }
     }
 }

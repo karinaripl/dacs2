@@ -96,7 +96,7 @@ class S3Collector implements SourceCollector {
                 .forcePathStyle(true)
                 .overrideConfiguration(options -> options.apiCallTimeout(Duration.ofMinutes(10))
                         .apiCallAttemptTimeout(Duration.ofMinutes(5))
-                        .putAdvancedOption(SdkAdvancedClientOption.USER_AGENT_PREFIX, "DACS-Collection-Scanner"))
+                        .putAdvancedOption(SdkAdvancedClientOption.USER_AGENT_PREFIX, MinioAuditReader.SCANNER_USER_AGENT))
                 .build();
     }
 

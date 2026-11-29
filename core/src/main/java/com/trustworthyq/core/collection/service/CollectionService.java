@@ -128,7 +128,7 @@ public class CollectionService {
                     List<RelationshipExample> directLinks = new ArrayList<>();
                     for (var edge : graph.edges()) {
                         counts.merge(edge.kind(), 1L, Long::sum);
-                        if (edge.directed() && "DOCUMENT_REFERENCE".equals(edge.kind()) && directLinks.size() < 20) {
+                        if (edge.directed() && directLinks.size() < 20) {
                             directLinks.add(new RelationshipExample(edge.fromPath(), edge.toPath(), edge.kind(), edge.basis()));
                         }
                     }
@@ -330,6 +330,9 @@ public class CollectionService {
             case "AUDIT_LOG_NOT_PROVIDED" -> "Источник не предоставил журнал обращений к документам.";
             case "AUDIT_COVERAGE_NOT_DECLARED" -> "Источник не указал период, который охватывает журнал обращений.";
             case "AUDIT_COVERAGE_NOT_VERIFIED" -> "Полнота журнала обращений не подтверждена.";
+            case "AUDIT_PARTIAL_HISTORY" -> "Источник предоставил только часть истории обращений.";
+            case "AUDIT_SYNTHETIC_NOT_ENABLED" -> "Демонстрационный журнал не включён для этого подключения.";
+            case "AUDIT_SYNTHETIC_NOT_VALIDATED" -> "Не удалось проверить демонстрационный журнал.";
             case "AUDIT_STREAM_INTERRUPTED" -> "Получение журнала обращений было прервано.";
             case "AUDIT_LOG_UNAVAILABLE" -> "Журнал обращений недоступен.";
             case "AUDIT_EVENTS_INVALID" -> "В журнале есть некорректные записи.";

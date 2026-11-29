@@ -151,6 +151,7 @@ public class DocumentIndex {
                     continue;
                 }
                 if (!rule.contentContains().isEmpty()) {
+                    if (file.hasVerifiedEmptyContent()) continue;
                     Set<UUID> evaluatedRules = evidence == null || evidence.evaluatedRules() == null
                             ? Set.of() : evidence.evaluatedRules();
                     Set<UUID> matchingRules = evidence == null || evidence.matchingRules() == null
@@ -160,7 +161,7 @@ public class DocumentIndex {
                         continue;
                     }
                     if (!matchingRules.contains(rule.id())) {
-                        pending |= !evidence.complete();
+                        pending |= !evidence.contentRulesFullyChecked();
                         continue;
                     }
                 }
@@ -176,14 +177,13 @@ public class DocumentIndex {
                     // A filename mentioned in prose is not proof of a directed dependency.
                     // Older records lack explicitLinks; keep their edges visible but mark them unclassified.
                     if (evidence.explicitLinks() != null && !explicitLinks.contains(reference)) continue;
-                    String resolved = resolve(file.path(), reference, documents, names);
+                    String resolved = resolve(file.path(), reference, documents, names, evidence.explicitLinks() == null);
                     if (resolved != null && !resolved.equals(file.path())) {
                         if (links.add(resolved)) {
                             incoming.computeIfAbsent(resolved, ignored -> new LinkedHashSet<>()).add(file.path());
                         }
                         var proof = new ReferenceProof(reference,
-                                evidence.explicitLinks() == null ? "REFERENCE_SOURCE_UNKNOWN"
-                                        : explicitLinks.contains(reference) ? "DOCUMENT_LINK" : "FILE_MENTION");
+                                evidence.explicitLinks() == null ? "REFERENCE_SOURCE_UNKNOWN" : "DOCUMENT_LINK");
                         var proofs = linkEvidence.computeIfAbsent(resolved, ignored -> new ArrayList<>());
                         if (!proofs.contains(proof)) proofs.add(proof);
                     }
@@ -208,8 +208,9 @@ public class DocumentIndex {
     }
 
     private static String resolve(String source, String reference, Map<String, Document> documents,
-                                  Map<String, List<String>> names) {
+                                  Map<String, List<String>> names, boolean legacy) {
         String target = reference.split("[?#]", 2)[0].replace('\\', '/');
+        if (source.startsWith("file:///")) return resolveFile(source, target, documents, names, legacy);
         if (target.isBlank() || target.startsWith("//")) return null;
         if (documents.containsKey(target)) return target;
         if (target.contains("%")) {
@@ -237,6 +238,39 @@ public class DocumentIndex {
         return byName != null && byName.size() == 1 ? byName.getFirst() : null;
     }
 
+    private static String resolveFile(String source, String target, Map<String, Document> documents,
+                                      Map<String, List<String>> names, boolean legacy) {
+        if (target.isBlank() || target.startsWith("//")) return null;
+        if (target.startsWith("file:///") && documents.containsKey(target)) return target;
+        try {
+            if (target.contains("%")) {
+                target = URLDecoder.decode(target.replace("+", "%2B"), StandardCharsets.UTF_8).replace('\\', '/');
+            }
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+        String root = "file:///";
+        boolean collectionUri = target.startsWith(root);
+        boolean legacyRooted = legacy && target.startsWith("/");
+        boolean rooted = collectionUri || legacyRooted;
+        String relative = collectionUri ? target.substring(root.length()) : legacyRooted ? target.substring(1) : target;
+        if (relative.startsWith("/") || relative.indexOf(':') >= 0 || relative.indexOf(0) >= 0) return null;
+        String parent = source.substring(root.length(), source.lastIndexOf('/') + 1);
+        var parts = new ArrayDeque<String>();
+        for (String part : (rooted ? relative : parent + relative).split("/")) {
+            if (part.isEmpty() || part.equals(".")) continue;
+            if (part.equals("..")) {
+                if (parts.isEmpty()) return null;
+                parts.removeLast();
+            } else parts.addLast(part);
+        }
+        String candidate = root + String.join("/", parts);
+        if (documents.containsKey(candidate)) return candidate;
+        if (!legacy || rooted) return null;
+        List<String> byName = names.get(relative);
+        return byName != null && byName.size() == 1 && byName.getFirst().startsWith(root) ? byName.getFirst() : null;
+    }
+
     private static Set<String> closure(Collection<String> initial, Map<String, Set<String>> incoming) {
         Set<String> seen = new LinkedHashSet<>(initial);
         var queue = new ArrayDeque<>(initial);
@@ -257,10 +291,24 @@ public class DocumentIndex {
         Document(String path, Instant modified, Evidence evidence, String hash) {
             this(path, modified, evidence, hash, null, null, null);
         }
+
+        boolean hasVerifiedEmptyContent() {
+            return facts != null && Long.valueOf(0).equals(facts.sizeBytes())
+                    && "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".equals(hash);
+        }
     }
     record Evidence(Set<String> references, Set<UUID> evaluatedRules, Set<UUID> matchingRules,
                     boolean complete, boolean text, String eTag, Set<String> textFingerprints,
-                    Set<String> explicitLinks) {
+                    Set<String> explicitLinks, Boolean contentRulesComplete) {
+        Evidence(Set<String> references, Set<UUID> evaluatedRules, Set<UUID> matchingRules,
+                 boolean complete, boolean text, String eTag, Set<String> textFingerprints,
+                 Set<String> explicitLinks) {
+            this(references, evaluatedRules, matchingRules, complete, text, eTag, textFingerprints, explicitLinks, null);
+        }
+
+        boolean contentRulesFullyChecked() {
+            return contentRulesComplete == null ? complete : contentRulesComplete;
+        }
         Evidence(Set<String> references, Set<UUID> evaluatedRules, Set<UUID> matchingRules,
                  boolean complete, boolean text, String eTag, Set<String> textFingerprints) {
             this(references, evaluatedRules, matchingRules, complete, text, eTag, textFingerprints, Set.of());
@@ -345,10 +393,8 @@ public class DocumentIndex {
             boolean textAvailable = !firstTokens.isEmpty() && !secondTokens.isEmpty();
             Double jaccard = textAvailable && !union.isEmpty() ? (double) shared.size() / union.size() : null;
             List<ReferenceProof> references = new ArrayList<>();
-            references.addAll(first.linkEvidence().getOrDefault(secondPath, List.of()).stream()
-                    .filter(proof -> "DOCUMENT_LINK".equals(proof.kind())).toList());
-            references.addAll(second.linkEvidence().getOrDefault(firstPath, List.of()).stream()
-                    .filter(proof -> "DOCUMENT_LINK".equals(proof.kind())).toList());
+            references.addAll(first.linkEvidence().getOrDefault(secondPath, List.of()));
+            references.addAll(second.linkEvidence().getOrDefault(firstPath, List.of()));
             List<String> limitations = new ArrayList<>();
             if (exact == null) limitations.add("BINARY_HASH_MISSING");
             if (!textAvailable) limitations.add("TEXT_FINGERPRINTS_UNAVAILABLE");
@@ -371,8 +417,7 @@ public class DocumentIndex {
             Map<String, List<DependencyEdge>> adjacency = new HashMap<>();
             for (Node node : nodes.values()) {
                 node.linkEvidence().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
-                    List<ReferenceProof> proof = entry.getValue().stream()
-                            .filter(item -> "DOCUMENT_LINK".equals(item.kind())).limit(5).toList();
+                    List<ReferenceProof> proof = entry.getValue().stream().limit(5).toList();
                     if (proof.isEmpty()) return;
                     if ("OUTGOING".equals(mode) || "BOTH".equals(mode)) {
                         adjacency.computeIfAbsent(node.path(), ignored -> new ArrayList<>()).add(
@@ -442,11 +487,13 @@ public class DocumentIndex {
 
             for (Node node : nodes.values()) {
                 node.linkEvidence().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
-                    List<ReferenceProof> evidence = entry.getValue().stream()
-                            .filter(proof -> "DOCUMENT_LINK".equals(proof.kind())).toList();
+                    List<ReferenceProof> evidence = List.copyOf(entry.getValue());
                     if (!evidence.isEmpty()) {
-                        var edge = new GraphEdge(node.path(), entry.getKey(), "DOCUMENT_REFERENCE", true,
-                                0, "Явная ссылка в документе", "DOCUMENT_REFERENCE_EXTRACTION_V1", evidence);
+                        boolean confirmed = evidence.stream().anyMatch(proof -> "DOCUMENT_LINK".equals(proof.kind()));
+                        var edge = new GraphEdge(node.path(), entry.getKey(),
+                                confirmed ? "DOCUMENT_REFERENCE" : "REFERENCE_SOURCE_UNKNOWN", true,
+                                0, confirmed ? "Явная ссылка в документе" : "Связь из старого сбора с неизвестным происхождением",
+                                "DOCUMENT_REFERENCE_EXTRACTION_V1", evidence);
                         edges.put(edgeKey(edge), edge);
                     }
                 });

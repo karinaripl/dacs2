@@ -93,7 +93,7 @@ public class AgingCalculator {
                 || "PARTIAL".equals(pii) || "ERROR".equals(pii);
         ResponseState responseState = needsReview ? ResponseState.WARNING : switch (status) {
             case "ACTIVE" -> ResponseState.KEEP;
-            case "OBSOLETE" -> ResponseState.ARCHIVE_CONFIRMATION_REQUIRED;
+            case "OBSOLETE" -> usage.synthetic() ? ResponseState.WARNING : ResponseState.ARCHIVE_CONFIRMATION_REQUIRED;
             default -> ResponseState.WARNING;
         };
         List<String> limitations = new ArrayList<>(unknownRotInputs);
@@ -126,6 +126,11 @@ public class AgingCalculator {
             quality = "INCOMPLETE";
             qualityReason = "AUDIT_COMPLETENESS_UNPROVEN_LEGACY_VERIFIED";
         }
+        if ("SYNTHETIC".equals(quality) && (!"AUDIT_SYNTHETIC_JOURNAL_PINNED".equals(qualityReason)
+                || !audit.path("coverageEvidenceId").asString("").matches("sha256:[0-9a-f]{64}"))) {
+            quality = "INVALID";
+            qualityReason = "AUDIT_SYNTHETIC_NOT_VALIDATED";
+        }
         var lastRead = instant(audit.path("lastReadTime"));
         var start = instant(audit.path("coverageStart"));
         var end = instant(audit.path("coverageEnd"));
@@ -139,12 +144,15 @@ public class AgingCalculator {
                 && reads != null && reads > 0
                 && lastRead != null && recent(lastRead, asOf)
                 && ("AUDIT_COVERAGE_DECLARED_NOT_VERIFIED".equals(qualityReason)
+                     || "AUDIT_COVERAGE_NOT_DECLARED".equals(qualityReason)
+                     || "AUDIT_PARTIAL_HISTORY".equals(qualityReason)
                     || "AUDIT_STREAM_INTERRUPTED".equals(qualityReason)
                     || "AUDIT_EVENTS_INVALID".equals(qualityReason));
-        if (!"VERIFIED".equals(quality) && !recentReadFromParsedJournal) {
+        if (!"VERIFIED".equals(quality) && !"SYNTHETIC".equals(quality) && !recentReadFromParsedJournal) {
             String reason = switch (qualityReason) {
                 case "AUDIT_COVERAGE_NOT_DECLARED" -> "AUDIT_COVERAGE_NOT_DECLARED";
                 case "AUDIT_COVERAGE_DECLARED_NOT_VERIFIED" -> "AUDIT_COVERAGE_NOT_VERIFIED";
+                case "AUDIT_PARTIAL_HISTORY", "AUDIT_SYNTHETIC_NOT_ENABLED", "AUDIT_SYNTHETIC_NOT_VALIDATED" -> qualityReason;
                 case "AUDIT_STREAM_INTERRUPTED" -> "AUDIT_STREAM_INTERRUPTED";
                 case "AUDIT_LOG_UNAVAILABLE" -> "AUDIT_LOG_UNAVAILABLE";
                 case "AUDIT_EVENTS_INVALID" -> "AUDIT_EVENTS_INVALID";
@@ -226,22 +234,26 @@ public class AgingCalculator {
                 : List.of();
         ConfidenceState auditState = switch (usage.quality()) {
             case "VERIFIED" -> ConfidenceState.CONFIRMED;
+            case "SYNTHETIC" -> ConfidenceState.INFERRED;
             case "INVALID" -> ConfidenceState.INVALID;
             case "NOT_PROVIDED" -> ConfidenceState.MISSING;
             default -> ConfidenceState.INCOMPLETE;
         };
-        String auditSource = "S3_AUDIT_LOG:" + path;
+        String auditSource = (usage.synthetic() ? "SYNTHETIC_S3_AUDIT_LOG:" : "S3_AUDIT_LOG:") + path;
+        boolean hasCoverageEvidence = audit.path("coverageEvidenceId").isString();
+        List<String> coverageEvidenceIds = hasCoverageEvidence
+                ? List.of(audit.path("coverageEvidenceId").asString()) : auditEvidenceIds;
         var usageFacts = List.of(
                 new FactEvidence("audit-quality", usage.quality(), auditSource, auditState,
-                        usage.reason(), null, usage.coverageStart(), usage.coverageEnd(), auditEvidenceIds,
-                        audit.path("evidenceIdsTruncated").asBoolean(false)),
+                        usage.reason(), null, usage.coverageStart(), usage.coverageEnd(), coverageEvidenceIds,
+                        !hasCoverageEvidence && audit.path("evidenceIdsTruncated").asBoolean(false)),
                 new FactEvidence("successful-reads", usage.successfulReads() == null ? null
                         : usage.successfulReads().toString(), auditSource,
-                        usage.value() != null ? ConfidenceState.CONFIRMED : auditState,
+                        usage.value() != null && !usage.synthetic() ? ConfidenceState.CONFIRMED : auditState,
                         usage.reason(), null, usage.coverageStart(), usage.coverageEnd(), auditEvidenceIds,
                         audit.path("evidenceIdsTruncated").asBoolean(false)),
                 new FactEvidence("last-read-time", usage.lastRead() == null ? null : usage.lastRead().toString(),
-                        auditSource, usage.value() != null ? ConfidenceState.CONFIRMED : auditState,
+                        auditSource, usage.value() != null && !usage.synthetic() ? ConfidenceState.CONFIRMED : auditState,
                         usage.reason(), usage.lastRead(), usage.coverageStart(), usage.coverageEnd(), lastReadEvidenceIds,
                         false));
         var usageRules = List.of(
@@ -268,7 +280,8 @@ public class AgingCalculator {
         double multiplier = 0.6 + 0.4 * b;
         var agingTrace = new MetricTrace("S", "aging-v1", List.of(
                 new FactEvidence("U", usage.value() == null ? null : usage.value().toString(), "CORE_U", usage.value() == null
-                        ? ConfidenceState.MISSING : ConfidenceState.CONFIRMED, usage.reason(), null, null, null),
+                        ? ConfidenceState.MISSING : usage.synthetic() ? ConfidenceState.INFERRED : ConfidenceState.CONFIRMED,
+                        usage.reason(), null, null, null, usage.synthetic() ? coverageEvidenceIds : List.of(), false),
                 new FactEvidence("B", Double.toString(b), "CORE_ROT", ConfidenceState.CONFIRMED,
                         "ROT weight sum capped at 1", null, null, null)),
                 List.of(new RuleTrace("SCORE_FORMULA", s != null, multiplier,
@@ -342,7 +355,9 @@ public class AgingCalculator {
     }
 
     private record Usage(Double value, String reason, UsageBasis basis, String quality, Instant lastRead,
-                         Instant coverageStart, Instant coverageEnd, Long successfulReads, Long inactiveDays) {}
+                         Instant coverageStart, Instant coverageEnd, Long successfulReads, Long inactiveDays) {
+        boolean synthetic() { return "SYNTHETIC".equals(quality); }
+    }
 
     public enum UsageBasis {
         RECENT_AUDIT_READ, AUDIT_INACTIVITY, NO_AUDIT, UNVERIFIED_AUDIT_COVERAGE, UNCLASSIFIED_AUDIT_WINDOW

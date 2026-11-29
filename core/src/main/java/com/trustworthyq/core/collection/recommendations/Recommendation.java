@@ -35,7 +35,8 @@ public record Recommendation(UUID id, Type type, String title, String explanatio
     public enum RetentionStatus { UNKNOWN, NEEDS_SCAN, ACTIVE, EXPIRED }
     public enum Finding {
         IDENTICAL_CONTENT, AUDITED_INACTIVITY, EMPTY_TEMPORARY_FILE, SMALL_OLD_TEMPORARY_FILE, SHARED_TEXT_FRAGMENTS,
-        OLD_MODIFICATION, OLD_WITH_ROT, TEMPORARY_WITHOUT_HISTORY, RESCAN, AUDIT_COVERAGE, COOLING_USAGE
+        OLD_MODIFICATION, OLD_WITH_ROT, TEMPORARY_WITHOUT_HISTORY, RESCAN, AUDIT_COVERAGE, COOLING_USAGE,
+        PROTECTED_WITHOUT_HISTORY
     }
     public enum Evidence { CONFIRMED, PRELIMINARY }
     public enum Check { VERIFY_RETENTION, VERIFY_DEPENDENCIES, VERIFY_USAGE, RESCAN_DOCUMENTS }
@@ -44,6 +45,7 @@ public record Recommendation(UUID id, Type type, String title, String explanatio
     public enum Restriction {
         RETENTION_ACTIVE(Eligibility.BLOCKED), DEPENDENCY(Eligibility.BLOCKED),
         GRAPH_INCOMPLETE(Eligibility.BLOCKED), RECENT_AUDIT_READ(Eligibility.NEEDS_REVIEW),
+        SYNTHETIC_AUDIT(Eligibility.BLOCKED),
         RECENT_FILESYSTEM_ACCESS_HINT(Eligibility.NEEDS_REVIEW),
         RETENTION_UNKNOWN(Eligibility.NEEDS_REVIEW), RESCAN_REQUIRED(Eligibility.NEEDS_REVIEW),
         HISTORICAL_RUN(Eligibility.NEEDS_REVIEW), ARCHIVE_RECORD_REQUIRED(Eligibility.NEEDS_REVIEW),
@@ -90,7 +92,15 @@ public record Recommendation(UUID id, Type type, String title, String explanatio
 
     public record Summary(int total, Map<Type, Long> byType, Long potentialSavingsBytes, Long archiveBytes,
                           Long theoreticalExcessBytes, Long executableSavingsBytes,
-                          long requiresReview, long blocked, long unsupported, VolumeUncertainty volumeUncertainty) {}
+                          long requiresReview, long blocked, long unsupported, VolumeUncertainty volumeUncertainty,
+                          Long reviewBytes, long reviewUnknown, Long archiveReviewBytes, long archiveReviewUnknown) {
+        public Summary(int total, Map<Type, Long> byType, Long potentialSavingsBytes, Long archiveBytes,
+                       Long theoreticalExcessBytes, Long executableSavingsBytes,
+                       long requiresReview, long blocked, long unsupported, VolumeUncertainty volumeUncertainty) {
+            this(total, byType, potentialSavingsBytes, archiveBytes, theoreticalExcessBytes, executableSavingsBytes,
+                    requiresReview, blocked, unsupported, volumeUncertainty, null, 0, null, 0);
+        }
+    }
     public record VolumeUncertainty(long potentialSavings, long executableSavings, long archive) {}
 
     public record Page(UUID requestId, Summary summary, List<Recommendation> items, Long nextOffset,

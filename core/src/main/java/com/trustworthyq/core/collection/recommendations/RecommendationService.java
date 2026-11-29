@@ -97,8 +97,10 @@ public class RecommendationService {
                     return Mono.zip(facts.snapshot(owner, impl, run), storage(owner, impl, context.latest()))
                             .map(data -> new SnapshotQueue(impl, context.latest(), data.getT2().basis(),
                                     build(owner, impl, data.getT1(), data.getT2()).stream()
+                                            // Approval only records an analytical decision. Execution restrictions remain on the card.
                                             .map(entry -> new Detail(entry.recommendation().withDecisionState(Status.PENDING,
-                                                    context.latest()), entry.objects(), entry.similarities(), null, null, null))
+                                                    context.latest()),
+                                                    entry.objects(), entry.similarities(), null, null, null))
                                             .toList()));
                 });
     }
@@ -147,7 +149,7 @@ public class RecommendationService {
         });
 
         Map<String, List<ObjectFacts>> archives = new LinkedHashMap<>();
-        Map<ReviewGroup, List<ObjectFacts>> reviews = new LinkedHashMap<>();
+        Map<ReviewGroup, List<FileData>> reviews = new LinkedHashMap<>();
         for (FileData file : files.values()) {
             if (assigned.contains(file.path())) continue;
             if (file.longInactive() && file.disposableTemporaryFile() && !file.protectedCopy()) {
@@ -157,22 +159,21 @@ public class RecommendationService {
             if (file.longInactive() && !storage.archived(owner, impl, file)) {
                 var restrictions = archiveRestrictions(file, storage);
                 archives.computeIfAbsent(file.folder(), ignored -> new ArrayList<>())
-                        .add(file.result(Role.ARCHIVE_CANDIDATE, "Подтверждено длительное отсутствие чтений",
+                        .add(file.result(Role.ARCHIVE_CANDIDATE, file.syntheticAudit()
+                                        ? "Длительный период без чтений по демонстрационному журналу"
+                                        : "Подтверждено длительное отсутствие чтений",
                                 eligibility(restrictions), restrictions, null));
                 continue;
             }
             var review = ReviewReason.of(file);
             if (review != null) {
                 var group = new ReviewGroup(review, review.preliminary() ? file.folder() : "");
-                var restrictions = file.needsRetentionScan() ? List.of(RESCAN_REQUIRED) : List.<Restriction>of();
-                reviews.computeIfAbsent(group, ignored -> new ArrayList<>())
-                        .add(file.result(Role.REVIEW, review.explanation, NEEDS_REVIEW,
-                                restrictions, null));
+                reviews.computeIfAbsent(group, ignored -> new ArrayList<>()).add(file);
             }
         }
         archives.forEach((folder, objects) -> queue.add(archive(impl, folder, objects)));
-        reviews.forEach((group, objects) -> queue.add(review(impl, group, objects)));
-        addSimilar(impl, snapshot.similarities(), files, queue);
+        reviews.forEach((group, objects) -> queue.add(review(impl, group, objects, storage)));
+        addSimilar(impl, snapshot.similarities(), files, queue, storage);
         return queue;
     }
 
@@ -236,6 +237,9 @@ public class RecommendationService {
             return "Наиболее позднее чтение, зафиксированное в журнале: " + lastRead;
         }
         if (modified != null && peersWithSameUsage.stream().noneMatch(copy -> modified.equals(copy.modified()))) {
+            if (file.candidate().analysis().assessment().u() == null) {
+                return "Более свежая дата изменения: " + modified + ". Использование экземпляра не установлено";
+            }
             return "Более свежая дата изменения среди копий с одинаковыми сведениями об использовании: " + modified;
         }
         return "Копии равноценны по доступным данным. Выбор сохраняемого экземпляра предварительный";
@@ -288,6 +292,7 @@ public class RecommendationService {
 
     private static List<Restriction> commonRestrictions(FileData file, Storage storage) {
         var restrictions = new ArrayList<Restriction>();
+        if (file.syntheticAudit()) restrictions.add(SYNTHETIC_AUDIT);
         if (!storage.latest()) restrictions.add(HISTORICAL_RUN);
         if (file.s3() && !file.path().startsWith("s3://" + storage.sourceBucket() + "/" + storage.sourcePrefix())) {
             restrictions.add(SOURCE_SCOPE_CHANGED);
@@ -308,10 +313,11 @@ public class RecommendationService {
                         : "Малый размер, давнее изменение и временное назначение по метаданным",
                 eligibility, restrictions, recorded.map(RecordedArchive::id).orElse(null));
         return card(impl, Type.DELETE, file.path(), empty ? Finding.EMPTY_TEMPORARY_FILE : Finding.SMALL_OLD_TEMPORARY_FILE,
-                Evidence.CONFIRMED, "Проверить временный файл перед устранением",
+                file.syntheticAudit() ? Evidence.PRELIMINARY : Evidence.CONFIRMED, "Проверить временный файл перед устранением",
                 (empty ? "Файл пуст и находится во временной папке. "
                         : "У временного файла малый размер и давняя дата изменения. ")
-                        + "Журнал подтверждает %d дней без чтений.".formatted(object.usage().inactiveDays()),
+                        + (file.syntheticAudit() ? "По демонстрационному журналу: %d дней без чтений."
+                        : "Журнал подтверждает %d дней без чтений.").formatted(object.usage().inactiveDays()),
                 "Уточнить назначение файла и рассмотреть устранение, если проверки допускают это",
                 empty ? Confidence.HIGH : Confidence.MEDIUM, eligibility, List.of(object), List.of());
     }
@@ -319,24 +325,77 @@ public class RecommendationService {
     private static Detail archive(UUID impl, String folder, List<ObjectFacts> objects) {
         long minimumDays = objects.stream().map(ObjectFacts::usage).mapToLong(usage -> usage.inactiveDays()).min().orElseThrow();
         String anchor = objects.stream().map(ObjectFacts::path).min(naturalOrder()).orElseThrow();
-        return card(impl, Type.ARCHIVE, anchor, Finding.AUDITED_INACTIVITY, Evidence.CONFIRMED,
-                "Создать архивную копию", "Для %d файлов в %s подтверждено отсутствие чтений не менее %d дней. "
+        boolean synthetic = objects.stream().anyMatch(file -> file.restrictions().contains(SYNTHETIC_AUDIT));
+        return card(impl, Type.ARCHIVE, anchor, Finding.AUDITED_INACTIVITY, synthetic ? Evidence.PRELIMINARY : Evidence.CONFIRMED,
+                "Создать архивную копию", (synthetic
+                        ? "По демонстрационному журналу для %d файлов в %s период без чтений не менее %d дней. "
+                        : "Для %d файлов в %s подтверждено отсутствие чтений не менее %d дней. ")
                         .formatted(objects.size(), folder, minimumDays) + "Оригиналы сохраняются в источнике.",
                 "Проверить условия хранения и создать архивную копию там, где это допустимо",
                 Confidence.HIGH, groupEligibility(objects), objects, List.of());
     }
 
-    private static Detail review(UUID impl, ReviewGroup group, List<ObjectFacts> objects) {
+    private static Detail review(UUID impl, ReviewGroup group, List<FileData> files, Storage storage) {
         var reason = group.reason();
         String key = reason.name() + (group.folder().isEmpty() ? "" : "\n" + group.folder());
         String context = group.folder().isEmpty() ? "" : " в " + group.folder();
+        var objects = files.stream().map(file -> file.result(Role.REVIEW, reviewDescription(file, reason.description(file)), NEEDS_REVIEW,
+                reviewRestrictions(file, storage), null)).toList();
         String explanation = "Файлов%s: %d. %s".formatted(context, objects.size(), reason.explanation);
-        return card(impl, Type.REVIEW_REQUIRED, key, reason.finding, reason.evidence, reason.title,
-                explanation, reason.action, reason.confidence, NEEDS_REVIEW, objects, List.of());
+        Long reviewBytes = bytes(objects);
+        explanation += reviewBytes == null ? " Объём ручной проверки полностью не определён."
+                : " Объём ручной проверки: %d байт.".formatted(reviewBytes);
+        if (reason == ReviewReason.OLD_WITH_ROT) {
+            explanation += reviewBytes == null ? " Объём для рассмотрения архивной копии полностью не определён."
+                    : " Объём для рассмотрения архивной копии: %d байт.".formatted(reviewBytes);
+        }
+        var confidence = reason.confidence;
+        String title = reason.title;
+        if (reason == ReviewReason.TEMPORARY_WITHOUT_HISTORY) {
+            long empty = files.stream().filter(FileData::emptyTemporaryFile).count();
+            long smallOld = files.stream().filter(file -> !file.emptyTemporaryFile() && file.disposableTemporaryFile()).count();
+            explanation += " Подтверждённо пустых временных файлов: %d. Старых малых файлов во временной папке с временным расширением: %d."
+                    .formatted(empty, smallOld);
+            confidence = files.stream().map(FileData::temporaryReviewConfidence).min(naturalOrder()).orElse(Confidence.LOW);
+            if (empty == files.size()) title = "Проверить необходимость хранения пустых временных файлов";
+            else if (smallOld == files.size()) title = "Проверить старые малые временные файлы";
+        }
+        return card(impl, Type.REVIEW_REQUIRED, key, reason.finding, reason.evidence, title,
+                explanation, reason.action, confidence, NEEDS_REVIEW, objects, List.of());
+    }
+
+    private static String reviewDescription(FileData file, String facts) {
+        StringBuilder result = new StringBuilder(facts);
+        if (file.activeRetention()) result.append(" Действует шаблон хранения. Сохраните экземпляр.");
+        if (file.hasDependency()) result.append(" Индекс содержит связь или защиту по связям. Сохраните экземпляр до уточнения.");
+        if (file.needsRetentionScan()) result.append(" Проверка применимости шаблонов хранения неполна.");
+        if (file.candidate().analysis().usage().recentFilesystemAccessHint()) {
+            result.append(" Недавний atime требует уточнения. Метка не указывает, кто обращался к файлу.");
+        }
+        String pii = file.candidate().analysis().assessment().piiStatus();
+        if ("DETECTED".equals(pii)) result.append(" Обнаружены персональные данные. Уточните правила обращения с ними.");
+        if ("REVIEW_REQUIRED".equals(pii) || "ERROR".equals(pii) || "PARTIAL".equals(pii)) {
+            result.append(" Результат проверки персональных данных требует уточнения.");
+        }
+        if ("UNSUPPORTED".equals(pii) || "NOT_SCANNED".equals(pii)) {
+            result.append(" Проверка персональных данных не выполнена.");
+        }
+        return result.toString();
+    }
+
+    private static List<Restriction> reviewRestrictions(FileData file, Storage storage) {
+        var restrictions = new ArrayList<>(commonRestrictions(file, storage));
+        if (file.hasDependency()) restrictions.add(DEPENDENCY);
+        if (file.candidate().constraints().map(value -> !value.graphComplete()).orElse(true)) {
+            restrictions.add(GRAPH_INCOMPLETE);
+        }
+        if (file.retentionStatus() == RetentionStatus.UNKNOWN) restrictions.add(RETENTION_UNKNOWN);
+        if (file.candidate().analysis().usage().recentFilesystemAccessHint()) restrictions.add(RECENT_FILESYSTEM_ACCESS_HINT);
+        return List.copyOf(restrictions);
     }
 
     private static void addSimilar(UUID impl, List<Similarity> similarities, Map<String, FileData> files,
-                                   List<Detail> queue) {
+                                   List<Detail> queue, Storage storage) {
         Map<String, List<Similarity>> adjacent = new TreeMap<>();
         for (Similarity pair : similarities) {
             if (!files.containsKey(pair.firstPath()) || !files.containsKey(pair.secondPath())) continue;
@@ -360,13 +419,15 @@ public class RecommendationService {
             }
             paths.sort(naturalOrder());
             var objects = paths.stream().map(files::get)
-                    .map(file -> file.result(Role.REVIEW, "Есть совпадающие текстовые фрагменты", AVAILABLE, List.of(), null))
+                    .map(file -> file.result(Role.REVIEW, reviewDescription(file,
+                                    "Есть совпадающие текстовые фрагменты. Сравните версии, назначение и актуальность."),
+                            AVAILABLE, reviewRestrictions(file, storage), null))
                     .toList();
             queue.add(card(impl, Type.REVIEW_SIMILAR_FILES, paths.getFirst(), Finding.SHARED_TEXT_FRAGMENTS,
                     Evidence.CONFIRMED, "Сравнить похожие документы",
                     "В %d документах найдено %d пар с совпадающими текстовыми фрагментами."
                             .formatted(paths.size(), observed.size()),
-                    "Сравнить содержимое, назначение и актуальность документов", Confidence.MEDIUM, AVAILABLE,
+                    "Сравнить версии, содержимое, назначение и актуальность документов", Confidence.MEDIUM, AVAILABLE,
                     objects, List.copyOf(observed)));
         }
     }
@@ -386,12 +447,13 @@ public class RecommendationService {
         Long executableSavings = bytes(removable.stream().filter(file -> file.eligibility() == AVAILABLE).toList());
         Long archiveBytes = bytes(targets.stream().filter(file -> file.role() == Role.ARCHIVE_CANDIDATE).toList());
         var restrictions = restrictions(objects);
-        boolean physical = type == Type.REMOVE_DUPLICATES || type == Type.ARCHIVE || type == Type.DELETE;
+        boolean physical = physicalReview(type);
         UUID id = stableId(impl + "\n" + type + "\n" + key);
         var recommendation = new Recommendation(id, type, title, explanation, action, objects.size(), total, savings,
                 archiveBytes, savings, executableSavings, objects.size() == 1 ? objects.getFirst().agingScore() : null, range,
                 confidence, confidence.ordinal() * 10 + typeRank(type), eligibility, restrictions, Status.PENDING,
-                finding, evidence, requiredChecks(type, finding, evidence, objects, targets), execution(physical, targets), false);
+                finding, evidence, requiredChecks(type, finding, evidence, objects, targets),
+                execution(physical, physical ? targets : objects), false);
         return new Detail(recommendation, List.copyOf(objects), similarities, null, null, null);
     }
 
@@ -427,15 +489,23 @@ public class RecommendationService {
                                               List<ObjectFacts> files, List<ObjectFacts> targets) {
         var checks = EnumSet.noneOf(Check.class);
         if (files.stream().anyMatch(file -> file.restrictions().contains(RESCAN_REQUIRED))) checks.add(Check.RESCAN_DOCUMENTS);
-        var relevantFiles = finding == Finding.OLD_WITH_ROT || finding == Finding.TEMPORARY_WITHOUT_HISTORY ? files : targets;
+        var relevantFiles = physicalReview(type) ? targets : files;
         if (relevantFiles.stream().anyMatch(file -> file.retentionStatus() == RetentionStatus.UNKNOWN
                 || file.retentionStatus() == RetentionStatus.NEEDS_SCAN)) checks.add(Check.VERIFY_RETENTION);
         if ((type == Type.REMOVE_DUPLICATES || type == Type.DELETE) && targets.stream().anyMatch(file ->
                 file.dependencyAnalysis().coverage() != DependencyCoverage.SCANNED_CONTENT
                         || file.restrictions().contains(GRAPH_INCOMPLETE))) checks.add(Check.VERIFY_DEPENDENCIES);
-        if (finding == Finding.TEMPORARY_WITHOUT_HISTORY) checks.add(Check.VERIFY_DEPENDENCIES);
-        if (evidence == Evidence.PRELIMINARY) checks.add(Check.VERIFY_USAGE);
+        if (finding == Finding.TEMPORARY_WITHOUT_HISTORY || !physicalReview(type)
+                && files.stream().anyMatch(file -> file.restrictions().contains(GRAPH_INCOMPLETE))) {
+            checks.add(Check.VERIFY_DEPENDENCIES);
+        }
+        if (evidence == Evidence.PRELIMINARY || (type == Type.REMOVE_DUPLICATES || type == Type.REVIEW_SIMILAR_FILES)
+                && files.stream().anyMatch(file -> file.agingScore() == null)) checks.add(Check.VERIFY_USAGE);
         return List.copyOf(checks);
+    }
+
+    private static boolean physicalReview(Type type) {
+        return type == Type.REMOVE_DUPLICATES || type == Type.ARCHIVE || type == Type.DELETE;
     }
 
     private static Eligibility groupEligibility(List<ObjectFacts> targets) {
@@ -481,11 +551,16 @@ public class RecommendationService {
         var potential = summarizeVolume(cards, Recommendation::potentialSavingsBytes);
         var executable = summarizeVolume(cards, Recommendation::executableSavingsBytes);
         var archive = summarizeVolume(cards, Recommendation::archiveBytes);
+        var reviews = cards.stream().filter(card -> card.type() == Type.REVIEW_REQUIRED).toList();
+        var review = summarizeVolume(reviews, Recommendation::totalBytes);
+        var archiveReview = summarizeVolume(reviews.stream().filter(card -> card.finding() == Finding.OLD_WITH_ROT).toList(),
+                Recommendation::totalBytes);
         return new Summary(cards.size(), counts, potential.bytes(), archive.bytes(), potential.bytes(), executable.bytes(),
                 cards.stream().filter(card -> card.eligibility() == NEEDS_REVIEW).count(),
                 cards.stream().filter(card -> card.eligibility() == BLOCKED).count(),
                 cards.stream().filter(card -> card.eligibility() == UNSUPPORTED).count(),
-                new VolumeUncertainty(potential.unknown(), executable.unknown(), archive.unknown()));
+                new VolumeUncertainty(potential.unknown(), executable.unknown(), archive.unknown()),
+                review.bytes(), review.unknown(), archiveReview.bytes(), archiveReview.unknown());
     }
 
     private static VolumeTotal summarizeVolume(List<Recommendation> cards, Function<Recommendation, Long> field) {
@@ -558,6 +633,9 @@ public class RecommendationService {
             }
         }
         Instant modified() { return time("modificationTime"); }
+        boolean syntheticAudit() {
+            return "SYNTHETIC".equals(candidate.metadata().path("accessStatistics").path("quality").asString(""));
+        }
         Instant confirmedRead() {
             var time = candidate.analysis().usage().lastAuditRead();
             return time != null && !time.isAfter(candidate.runStartedAt()) ? time : null;
@@ -579,6 +657,11 @@ public class RecommendationService {
         boolean disposableTemporaryFile() {
             return emptyTemporaryFile() || (size() != null && size() > 0 && temporaryExtension() && temporaryFolder()
                     && signal("SMALL_FILE") && signal("OLD_MODIFICATION"));
+        }
+        Confidence temporaryReviewConfidence() {
+            boolean recentHint = candidate.analysis().usage().recentFilesystemAccessHint();
+            if (emptyTemporaryFile()) return recentHint ? Confidence.MEDIUM : Confidence.HIGH;
+            return disposableTemporaryFile() && !recentHint && !protectedCopy() ? Confidence.MEDIUM : Confidence.LOW;
         }
         boolean signal(String rule) {
             return candidate.analysis().assessment().signals().stream().anyMatch(signal -> rule.equals(signal.rule()));
@@ -658,6 +741,10 @@ public class RecommendationService {
                 "Проверить старые файлы и рассмотреть архивную копию",
                 "Кроме давней даты изменения найдены дополнительные признаки ROT. Истории недостаточно для вывода об использовании.",
                 "Проверить назначение и сроки хранения, затем рассмотреть архивную копию", Confidence.MEDIUM),
+        PROTECTED(Finding.PROTECTED_WITHOUT_HISTORY, Evidence.PRELIMINARY,
+                "Проверить основания хранения связанных или защищённых документов",
+                "Обнаружены действующие шаблоны хранения или зависимости. Достоверная история обращений недоступна.",
+                "Сохранить защищённый экземпляр и уточнить обязательства, назначение и связи", Confidence.MEDIUM),
         TEMPORARY_WITHOUT_HISTORY(Finding.TEMPORARY_WITHOUT_HISTORY, Evidence.PRELIMINARY,
                 "Проверить необходимость хранения временных файлов",
                 "Признаки временного назначения сочетаются с давней датой изменения или малым размером. Использование не установлено.",
@@ -680,7 +767,20 @@ public class RecommendationService {
         }
 
         boolean preliminary() {
-            return this == OLD_MODIFICATION || this == OLD_WITH_ROT || this == TEMPORARY_WITHOUT_HISTORY;
+            return this == OLD_MODIFICATION || this == OLD_WITH_ROT || this == TEMPORARY_WITHOUT_HISTORY || this == PROTECTED;
+        }
+
+        String description(FileData file) {
+            if (this != TEMPORARY_WITHOUT_HISTORY) return explanation;
+            if (file.emptyTemporaryFile()) {
+                return "Размер 0 байт подтверждён SHA-256 пустого содержимого. Проверьте, нужно ли хранить этот временный файл. История обращений недоступна.";
+            }
+            if (file.disposableTemporaryFile()) {
+                return "Старый малый файл имеет временное расширение и находится во временной папке. История обращений недоступна. "
+                        + (file.protectedCopy() ? "Уточните назначение и основания хранения."
+                        : "Уточните назначение и проверьте возможность устранения после проверки ограничений.");
+            }
+            return "Обнаружены отдельные признаки временного назначения. Уточните назначение и актуальность файла у владельца. История обращений недоступна.";
         }
 
         static ReviewReason of(FileData file) {
@@ -694,10 +794,12 @@ public class RecommendationService {
                 if (old) return OLD_MODIFICATION;
             }
             if (file.needsRetentionScan()) return RESCAN;
+            if (!file.s3() && assessment.s() == null && (file.activeRetention() || file.hasDependency())) return PROTECTED;
             if ("NO_READS_OVER_COOLING_WINDOW".equals(assessment.usageReason()) && assessment.b() > 0) {
                 return COOLING_USAGE;
             }
-            return file.s3() && file.candidate().analysis().usage().basis() == UsageBasis.UNVERIFIED_AUDIT_COVERAGE
+            var basis = file.candidate().analysis().usage().basis();
+            return file.s3() && (basis == UsageBasis.UNVERIFIED_AUDIT_COVERAGE || basis == UsageBasis.NO_AUDIT)
                     ? AUDIT_COVERAGE : null;
         }
     }

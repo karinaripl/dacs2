@@ -85,10 +85,18 @@ class RecommendationBasis {
         var usage = type == Type.REVIEW_SIMILAR_FILES ? null : new Usage(file.usage().basis(), file.usageReason(),
                 file.agingState(), file.usage().recentFilesystemAccessHint(),
                 physical && file.usage().basis() == UsageBasis.RECENT_AUDIT_READ ? file.usage().lastAuditRead() : null);
-        boolean retentionReview = file.restrictions().contains(Restriction.RESCAN_REQUIRED);
+        boolean similarity = type == Type.REVIEW_SIMILAR_FILES;
+        boolean retentionReview = !similarity && file.restrictions().contains(Restriction.RESCAN_REQUIRED);
         var protection = physical || retentionReview ? protection(file) : null;
+        // Before review conditions were displayed, the legacy basis only included rescan for manual cards.
+        List<Restriction> restrictions = List.of();
+        if (type == Type.REVIEW_REQUIRED && retentionReview) {
+            restrictions = List.of(Restriction.RESCAN_REQUIRED);
+        } else if (physical && file.role() != Role.KEEP) {
+            restrictions = file.restrictions().stream().sorted().toList();
+        }
         return new ObjectBasis(file.path(), version, usage, protection, file.role(), file.eligibility(),
-                file.role() == Role.KEEP ? List.of() : file.restrictions().stream().sorted().toList(),
+                restrictions,
                 file.role() == Role.REMOVAL_CANDIDATE ? file.archiveId() : null);
     }
 

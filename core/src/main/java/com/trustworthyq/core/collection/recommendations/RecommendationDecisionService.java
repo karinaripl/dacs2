@@ -15,6 +15,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Map;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -66,6 +67,30 @@ public class RecommendationDecisionService {
                                             ? detail.recommendation().withStatus(previous.status())
                                             : detail.recommendation();
                                 }).toList()));
+    }
+
+    /** Complete, owner-scoped snapshot for analytical chat. Examples are limited only when rendering. */
+    public Mono<List<Detail>> researchFindings(UUID owner, UUID run, Set<Type> types, String path) {
+        return recommendations.queue(owner, run).flatMap(queue -> {
+            Mono<Map<UUID, RecommendationDecision>> saved = queue.latest()
+                    ? decisions.decisions(owner, queue.implementationId()).collectMap(RecommendationDecision::recommendationId)
+                    : Mono.just(Map.of());
+            return saved.map(previous -> {
+                Instant now = Instant.now();
+                return queue.entries().stream()
+                        .filter(detail -> types.isEmpty() || types.contains(detail.recommendation().type()))
+                        .filter(detail -> path == null || detail.objects().stream().anyMatch(file -> path.equals(file.path())))
+                        .map(detail -> {
+                            var decision = previous.get(detail.recommendation().id());
+                            if (decision == null) return detail;
+                            String fingerprint = basis.fingerprint(detail);
+                            return applies(decision, detail, queue, fingerprint, now) ? view(detail, fingerprint, decision) : detail;
+                        })
+                        .filter(detail -> path != null || detail.recommendation().status() == Status.PENDING
+                                || detail.recommendation().status() == Status.APPROVED)
+                        .toList();
+            });
+        });
     }
 
     /** Reuses the existing bounded recommendation analysis and returns only duplicate-related findings. */

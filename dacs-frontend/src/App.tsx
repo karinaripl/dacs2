@@ -340,7 +340,7 @@ function Overview({ data, onNavigate, onOpenPii, onOpenRecommendations, onDiscus
 type S3Fields = {
   endpoint: string; bucket: string; accessKey: string; secretKey: string; region: string;
   prefix: string; sessionToken: string; archiveBucket: string; auditBucket: string; auditKey: string;
-  coverageStart: string; coverageEnd: string;
+  coverageStart: string; coverageEnd: string; syntheticJournalSha256: string;
 }
 
 function configObject(value: unknown): Record<string, unknown> {
@@ -372,6 +372,7 @@ function s3Fields(config: Record<string, unknown>): S3Fields {
     auditBucket: configText(audit, 'bucket'), auditKey: configText(audit, 'key'),
     coverageStart: localDateTime(configText(audit, 'coverageStart')),
     coverageEnd: localDateTime(configText(audit, 'coverageEnd')),
+    syntheticJournalSha256: configText(audit, 'syntheticJournalSha256'),
   }
 }
 
@@ -398,13 +399,25 @@ function serializeS3(fields: S3Fields, existing: Record<string, unknown>): strin
     if (value) config[key] = value
     else delete config[key]
   }
-  if (auditBucket || auditKey || coverageStart || coverageEnd) {
+  const syntheticJournalSha256 = fields.syntheticJournalSha256.trim().toLowerCase()
+  if (auditBucket || auditKey || coverageStart || coverageEnd || syntheticJournalSha256) {
     if (!auditBucket.trim() || !auditKey.trim()) throw new Error(t("Укажите бакет и ключ файла журнала."))
     if (Boolean(coverageStart) !== Boolean(coverageEnd)) throw new Error(t("Укажите обе даты покрытия журнала."))
     if (coverageStart && new Date(coverageStart) >= new Date(coverageEnd)) {
       throw new Error(t("Начало покрытия журнала должно быть раньше окончания."))
     }
     const audit = { ...configObject(existing.auditLog), bucket: auditBucket.trim(), key: auditKey } as Record<string, unknown>
+    if (syntheticJournalSha256) {
+      if (!/^[0-9a-f]{64}$/.test(syntheticJournalSha256)) {
+        throw new Error(t("SHA-256 журнала должен содержать 64 шестнадцатеричных символа."))
+      }
+      if (!coverageStart || !coverageEnd || audit.partial === true) {
+        throw new Error(t("Для демонстрационного режима укажите обе даты и используйте полный журнал."))
+      }
+      audit.syntheticJournalSha256 = syntheticJournalSha256
+    } else {
+      delete audit.syntheticJournalSha256
+    }
     for (const key of ['coverageStart', 'coverageEnd'] as const) {
       if (fields[key]) {
         const previous = configText(audit, key)
@@ -534,8 +547,10 @@ function ImplDialog({ sources, existing, onClose, onSaved }: { sources: SourceRe
                 {field('auditKey', t("Ключ файла журнала"), { placeholder: 'audit/minio.jsonl' })}
                 {field('coverageStart', t("Начало покрытия"), { type: 'datetime-local' })}
                 {field('coverageEnd', t("Конец покрытия"), { type: 'datetime-local' })}
+                {field('syntheticJournalSha256', t("Демонстрационный режим — SHA-256 журнала"))}
               </div>
               <p className="form-help">{t("Даты указываются в местном времени. Заполняйте их, если журнал покрывает весь интервал.")}</p>
+              <p className="form-help">{t("Укажите SHA-256 полного синтетического журнала из доверенного набора. Пустое поле выключает демонстрационный режим.")}</p>
             </details>
           </>}
           {isFileStorage && <label className="impl-field">{t("Каталог ")}<div className="directory-picker"><input value={directory} onChange={event => setDirectory(event.target.value)} placeholder="DACS_Demo_10000/data" required />

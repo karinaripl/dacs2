@@ -5,14 +5,14 @@ import java.util.UUID;
 
 public record DocumentEvidence(Set<String> references, Set<UUID> evaluatedRules, Set<UUID> matchingRules,
                                boolean complete, boolean text, String eTag, Set<String> textFingerprints,
-                               Set<String> explicitLinks) {
+                               Set<String> explicitLinks, Boolean contentRulesComplete) {
     public DocumentEvidence(Set<String> references, Set<UUID> evaluatedRules, Set<UUID> matchingRules,
                             boolean complete, boolean text, String eTag, Set<String> textFingerprints) {
-        this(references, evaluatedRules, matchingRules, complete, text, eTag, textFingerprints, Set.of());
+        this(references, evaluatedRules, matchingRules, complete, text, eTag, textFingerprints, Set.of(), null);
     }
 
     public DocumentEvidence(Set<String> references, Set<UUID> evaluatedRules, Set<UUID> matchingRules,
                             boolean complete, boolean text, String eTag) {
-        this(references, evaluatedRules, matchingRules, complete, text, eTag, Set.of(), Set.of());
+        this(references, evaluatedRules, matchingRules, complete, text, eTag, Set.of(), Set.of(), null);
     }
 }

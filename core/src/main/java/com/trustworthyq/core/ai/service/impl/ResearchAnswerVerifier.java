@@ -1,6 +1,9 @@
 package com.trustworthyq.core.ai.service.impl;
 
 import com.trustworthyq.core.ai.service.impl.ResearchEvidenceLedger.Entry;
+import com.trustworthyq.core.ai.service.impl.ResearchPlanner.AnswerFocus;
+import com.trustworthyq.core.collection.recommendations.Recommendation;
+import com.trustworthyq.core.collection.service.CollectionService.FileEvidence;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -20,6 +23,355 @@ import java.util.Set;
 /** Verifies model-selected scalar facts against tool results and renders only resolved values. */
 @Component
 final class ResearchAnswerVerifier {
+    private static final int RECOMMENDATION_EXAMPLES = 3;
+
+    String renderRecommendationResearch(ResearchPlanner.Intent intent, List<Recommendation.Detail> evidence,
+                                        Set<Recommendation.Type> savingsTypes, boolean temporary, AnswerFocus focus) {
+        var type = switch (intent) {
+            case DELETE -> Recommendation.Type.DELETE;
+            case ARCHIVE -> Recommendation.Type.ARCHIVE;
+            case DUPLICATES -> Recommendation.Type.REMOVE_DUPLICATES;
+            default -> null;
+        };
+        if (intent == ResearchPlanner.Intent.SAVINGS) {
+            var matching = evidence.stream().filter(detail -> savingsTypes.isEmpty() || savingsTypes.contains(detail.recommendation().type()))
+                    .filter(detail -> !temporary || detail.recommendation().type() != Recommendation.Type.DELETE
+                            || temporaryCandidate(detail.recommendation())).toList();
+            String scope = savingsTypes.isEmpty() ? "Рекомендации выбранного сбора" : savingsTypes.stream()
+                    .map(selected -> temporary && selected == Recommendation.Type.DELETE
+                            ? "Удаление временных файлов" : recommendationTypeLabel(selected))
+                    .collect(java.util.stream.Collectors.joining(" · "));
+            if (matching.isEmpty()) return "В выбранном сборе нет подходящих рекомендаций для расчёта экономии по этому запросу.";
+            var answer = new StringBuilder("**").append(scope).append("**");
+            appendVolume(answer, "Условная экономия", matching, Recommendation::potentialSavingsBytes);
+            appendVolume(answer, "Исполнимая экономия", matching, Recommendation::executableSavingsBytes);
+            if (savingsTypes.contains(Recommendation.Type.ARCHIVE)) {
+                appendVolume(answer, "Объём архивных копий", matching.stream()
+                        .filter(detail -> detail.recommendation().type() == Recommendation.Type.ARCHIVE).toList(),
+                        Recommendation::archiveBytes);
+                answer.append("\nАрхивная копия сохраняет оригинал в исходном хранилище.");
+            }
+            if (hasSyntheticEvidence(matching)) answer.append("\n\nДля карточек с синтетическим аудитом исполнение заблокировано.");
+            if (focus.fullList()) appendRecommendationExamples(answer, matching, null, focus);
+            return answer.toString();
+        }
+        if (type == null) return renderQueueAdvice(intent, evidence, focus);
+
+        var selected = evidence.stream().filter(detail -> detail.recommendation().type() == type)
+                .filter(detail -> !temporary || temporaryCandidate(detail.recommendation())).toList();
+        var target = type == Recommendation.Type.ARCHIVE ? Recommendation.Role.ARCHIVE_CANDIDATE
+                : Recommendation.Role.REMOVAL_CANDIDATE;
+        String heading = recommendationTypeLabel(type);
+        var answer = new StringBuilder();
+        if (selected.isEmpty()) {
+            answer.append("В выбранном сборе нет ожидающих решения или согласованных карточек типа «")
+                    .append(heading).append("».");
+            var reviews = evidence.stream().filter(detail -> preliminaryFor(type, detail.recommendation())).toList();
+            if (!reviews.isEmpty()) {
+                answer.append("\n\nНа ручной проверке: ").append(cardCount(reviews.size())).append(", ")
+                        .append(fileCount(objectCount(reviews, Recommendation.Role.REVIEW)))
+                        .append(". Достоверной истории нет, поэтому U и S не рассчитаны.");
+                appendRecommendationExamples(answer, reviews, null, focus);
+                appendVolume(answer, "Объём ручной проверки", reviews, Recommendation::totalBytes);
+            }
+            return answer.toString();
+        }
+        answer.append("**").append(heading).append("**. Карточек: **").append(selected.size())
+                .append("**, уникальных объектов для ").append(type == Recommendation.Type.ARCHIVE ? "архива" : "рассмотрения к устранению")
+                .append(": **").append(objectCount(selected, target)).append("**. Учтены карточки, ожидающие рассмотрения или согласованные.");
+        if (type == Recommendation.Type.REMOVE_DUPLICATES) answer.append(" Сохраняемых экземпляров: **")
+                .append(objectCount(selected, Recommendation.Role.KEEP)).append("**.");
+        appendExecutionSummary(answer, selected, target);
+        appendRecommendationExamples(answer, selected, null, focus);
+        if (type == Recommendation.Type.ARCHIVE) appendVolume(answer, "Объём архивных копий", selected, Recommendation::archiveBytes);
+        else {
+            appendVolume(answer, "Условная экономия", selected, Recommendation::potentialSavingsBytes);
+            appendVolume(answer, "Исполнимая экономия", selected, Recommendation::executableSavingsBytes);
+        }
+        answer.append("\n\nСогласие сохраняет аналитическое решение. Операции над файлами подтверждаются отдельно.");
+        return answer.toString();
+    }
+
+    private static boolean temporaryCandidate(Recommendation card) {
+        return card.finding() == Recommendation.Finding.EMPTY_TEMPORARY_FILE
+                || card.finding() == Recommendation.Finding.SMALL_OLD_TEMPORARY_FILE;
+    }
+
+    private static boolean preliminaryFor(Recommendation.Type type, Recommendation card) {
+        if (card.type() != Recommendation.Type.REVIEW_REQUIRED) return false;
+        return type == Recommendation.Type.DELETE && card.finding() == Recommendation.Finding.TEMPORARY_WITHOUT_HISTORY
+                || type == Recommendation.Type.ARCHIVE && (card.finding() == Recommendation.Finding.OLD_WITH_ROT
+                || card.finding() == Recommendation.Finding.OLD_MODIFICATION);
+    }
+
+    private String renderQueueAdvice(ResearchPlanner.Intent intent, List<Recommendation.Detail> evidence, AnswerFocus focus) {
+        if (evidence.isEmpty()) return "В выбранном сборе нет ожидающих решения или согласованных рекомендаций.";
+        var answer = new StringBuilder("В выбранном сборе **").append(cardCount(evidence.size())).append("**.");
+        for (var type : Recommendation.Type.values()) {
+            var cards = evidence.stream().filter(item -> item.recommendation().type() == type).toList();
+            if (cards.isEmpty()) continue;
+            answer.append("\n- ").append(recommendationTypeLabel(type)).append(": ").append(cardCount(cards.size()))
+                    .append(", ").append(fileCount(objectCount(cards, null))).append(" в этой группе.");
+        }
+        appendVolumes(answer, evidence);
+        if (intent == ResearchPlanner.Intent.OPTIMIZATION) {
+            answer.append("\n\n**С чего начать**\n1. Проверьте обязательства хранения и входящие ссылки.\n")
+                    .append("2. В группах точных дубликатов подтвердите, какой экземпляр нужно сохранить.\n")
+                    .append("3. По временным и старым файлам уточните назначение и историю. При неизвестном использовании оставьте их на ручной проверке.");
+            var examples = evidence.stream().filter(item -> item.recommendation().type() != Recommendation.Type.KEEP).toList();
+            appendRecommendationExamples(answer, examples, null, focus);
+        }
+        if (hasSyntheticEvidence(evidence)) answer.append("\n\nЧасть карточек основана на синтетическом журнале. ")
+                .append("Эти сведения описывают демонстрационный сценарий и не разрешают операции.");
+        return answer.toString();
+    }
+
+    String renderRecommendationFile(FileEvidence file, List<Recommendation.Detail> findings, Recommendation.Type requestedType,
+                                    AnswerFocus focus) {
+        if (focus.executionOnly()) return renderFileExecution(file, findings, requestedType, focus);
+        var metadata = file.metadata();
+        var score = file.assessment();
+        var audit = metadata.audit();
+        var answer = new StringBuilder("**Файл:** `").append(escape(displayPath(metadata.path(), focus))).append("`");
+        if (metadata.sizeBytes() != null) answer.append(" · ").append(formatBytes(metadata.sizeBytes()));
+        if (metadata.modificationTime() != null) answer.append("\n- Изменён: ").append(metadata.modificationTime());
+        if (focus.hashes() && metadata.sha256() != null) answer.append("\n- SHA-256: `").append(escape(metadata.sha256())).append("`");
+        if (score != null) answer.append("\n- Старение: ").append(statusLabel(score.status()))
+                .append(". U: ").append(numberOrUnknown(score.u() == null ? null : score.u().toString()))
+                .append(", B: ").append(formatMetric(Double.toString(score.b()))).append(", S: ")
+                .append(numberOrUnknown(score.s() == null ? null : score.s().toString()))
+                .append(". Причина: ").append(humanReason(score.usageReason())).append('.');
+        if (audit != null) {
+            answer.append("\n- История: ").append(auditQuality(audit.quality())).append('.');
+            if (audit.successfulReads() != null) answer.append(" Чтений по журналу: ").append(audit.successfulReads()).append('.');
+            if (audit.lastReadTime() != null) answer.append(" Последнее: ").append(audit.lastReadTime()).append('.');
+            if (audit.coverageStart() != null && audit.coverageEnd() != null) {
+                answer.append(" Интервал: ").append(audit.coverageStart()).append(" — ").append(audit.coverageEnd()).append('.');
+            }
+            if ("SYNTHETIC".equals(audit.quality())) answer.append(" Сведения относятся к демонстрационному сценарию.");
+        }
+        for (var rule : file.retentionRules()) {
+            answer.append("\n- Шаблон хранения «").append(escape(rule.name())).append("»: ")
+                    .append(rule.active() ? "действует" : "срок истёк");
+            if (rule.retainUntil() != null) answer.append(" (до ").append(rule.retainUntil()).append(')');
+            answer.append('.');
+        }
+        if (file.retentionScanPending() || !file.retentionRulesComplete()) answer.append("\n- Проверка шаблонов хранения неполна.");
+        for (var edge : file.directLinks().stream().limit(focus.fullList() ? Long.MAX_VALUE : 3).toList()) {
+            boolean unknown = edge.evidence().stream().anyMatch(proof -> "REFERENCE_SOURCE_UNKNOWN".equals(proof.kind()));
+            answer.append("\n- `").append(escape(displayPath(edge.fromPath(), focus))).append("` → `")
+                    .append(escape(displayPath(edge.toPath(), focus)))
+                    .append("`").append(unknown ? " — связь с неизвестным происхождением." : " — явная ссылка.");
+        }
+        if (!file.directLinksComplete() || !focus.fullList() && file.directLinks().size() > 3) {
+            answer.append("\n- Показана часть связей. По данным Core всего: ").append(file.directLinkCount()).append('.');
+        }
+        if (findings == null) {
+            answer.append("\n\nКарточки Core для этого файла прочитать не удалось.");
+        } else if (requestedType != null) {
+            var matching = findings.stream().filter(detail -> detail.recommendation().type() == requestedType).toList();
+            if (matching.isEmpty()) answer.append("\n\nДля этого файла нет карточки типа «")
+                    .append(recommendationTypeLabel(requestedType)).append("».");
+            else appendRecommendationExamples(answer, matching, metadata.path(), focus);
+            var other = findings.stream().filter(detail -> detail.recommendation().type() != requestedType).toList();
+            if (!other.isEmpty()) {
+                answer.append("\n\n**Другие рекомендации Core по этому файлу**");
+                appendRecommendationExamples(answer, other, metadata.path(), focus);
+            }
+        } else if (findings.isEmpty()) {
+            answer.append("\n\nВ выбранном сборе нет карточек рекомендаций для этого файла.");
+        } else {
+            appendRecommendationExamples(answer, findings, metadata.path(), focus);
+        }
+        return answer.toString();
+    }
+
+    private static long objectCount(List<Recommendation.Detail> evidence, Recommendation.Role role) {
+        return evidence.stream().flatMap(detail -> detail.objects().stream())
+                .filter(file -> role == null || file.role() == role).map(Recommendation.ObjectFacts::path).distinct().count();
+    }
+
+    private static String renderFileExecution(FileEvidence file, List<Recommendation.Detail> findings,
+                                              Recommendation.Type type, AnswerFocus focus) {
+        String path = file.metadata().path();
+        var matching = findings == null ? List.<Recommendation.Detail>of() : findings.stream()
+                .filter(detail -> type == null || detail.recommendation().type() == type).toList();
+        var targets = matching.stream().flatMap(detail -> detail.objects().stream())
+                .filter(object -> path.equals(object.path()) && (object.role() == Recommendation.Role.REMOVAL_CANDIDATE
+                        || object.role() == Recommendation.Role.ARCHIVE_CANDIDATE)).toList();
+        boolean available = targets.stream().anyMatch(object -> object.eligibility() == Recommendation.Eligibility.AVAILABLE);
+        var answer = new StringBuilder("**Файл:** `").append(escape(displayPath(path, focus))).append("`");
+        if (available) answer.append(" — Core допускает операцию после отдельного подтверждения.");
+        else if (!targets.isEmpty()) answer.append(" — исполнение сейчас недоступно.");
+        else if (findings == null) answer.append(" — проверить карточки исполнения не удалось.");
+        else answer.append(type == Recommendation.Type.DELETE ? " — отдельной рекомендации на удаление нет."
+                : " — карточки, допускающей операцию по этому запросу, нет.");
+
+        var reasons = new LinkedHashSet<String>();
+        for (var target : targets) target.restrictions().forEach(reason -> reasons.add(restrictionLabel(reason.name())));
+        if (file.retentionRules().stream().anyMatch(rule -> rule.active())) reasons.add(restrictionLabel("RETENTION_ACTIVE"));
+        if (file.retentionScanPending()) reasons.add(restrictionLabel("RESCAN_REQUIRED"));
+        if (file.directLinks().stream().anyMatch(edge -> path.equals(edge.toPath()))) {
+            reasons.add(restrictionLabel("DEPENDENCY"));
+        }
+        if (!file.directLinksComplete()) reasons.add(restrictionLabel("GRAPH_INCOMPLETE"));
+        if (type == Recommendation.Type.DELETE && targets.isEmpty() && file.assessment() != null
+                && file.assessment().s() == null) reasons.add(humanReason(file.assessment().usageReason()));
+        for (var reason : reasons) answer.append("\n- ").append(reason).append('.');
+        if (!targets.isEmpty() || !reasons.isEmpty()) {
+            answer.append("\n\n").append(available ? "Следующий шаг — проверить актуальность плана операции."
+                    : "Проверьте перечисленные условия в карточке. Аналитическое согласие само по себе не разрешает операцию.");
+        }
+        return answer.toString();
+    }
+
+    private static boolean hasSyntheticEvidence(List<Recommendation.Detail> evidence) {
+        return evidence.stream().anyMatch(detail -> detail.recommendation().restrictions()
+                .contains(Recommendation.Restriction.SYNTHETIC_AUDIT));
+    }
+
+    private static void appendExecutionSummary(StringBuilder answer, List<Recommendation.Detail> evidence, Recommendation.Role role) {
+        long available = evidence.stream().filter(detail -> detail.recommendation().execution().applicable())
+                .flatMap(detail -> detail.objects().stream()).filter(file -> file.role() == role
+                        && file.eligibility() == Recommendation.Eligibility.AVAILABLE)
+                .map(Recommendation.ObjectFacts::path).distinct().count();
+        answer.append("\n\nДоступно к исполнению по данным Core: **").append(fileCount(available)).append("**.");
+        if (hasSyntheticEvidence(evidence)) answer.append(" Синтетический аудит описывает демонстрационный сценарий. ")
+                .append("Для основанных на нём карточек действует запрет физического исполнения.");
+    }
+
+    private void appendRecommendationExamples(StringBuilder answer, List<Recommendation.Detail> evidence, String path, AnswerFocus focus) {
+        var filesInScope = evidence.stream().flatMap(detail -> detail.objects().stream())
+                .filter(file -> path == null || path.equals(file.path())).toList();
+        var nameCounts = filesInScope.stream().map(Recommendation.ObjectFacts::path).distinct()
+                .collect(java.util.stream.Collectors.groupingBy(ResearchAnswerVerifier::fileName,
+                        java.util.stream.Collectors.counting()));
+        var common = new LinkedHashSet<Recommendation.Restriction>();
+        if (!filesInScope.isEmpty()) {
+            common.addAll(filesInScope.getFirst().restrictions());
+            filesInScope.forEach(file -> common.retainAll(file.restrictions()));
+        }
+        boolean syntheticCommon = common.remove(Recommendation.Restriction.SYNTHETIC_AUDIT);
+        if (!common.isEmpty()) answer.append("\nОбщие ограничения: ").append(restrictionNames(common)).append('.');
+        boolean synthetic = path != null && hasSyntheticEvidence(evidence);
+        if (synthetic) answer.append("\nДля карточек с синтетическим аудитом исполнение заблокировано.");
+        List<Recommendation.Detail> examples = evidence.stream()
+                .sorted(java.util.Comparator.comparingInt((Recommendation.Detail detail) -> detail.recommendation().priority())
+                        .thenComparing(detail -> detail.recommendation().id()))
+                .limit(focus.fullList() ? Long.MAX_VALUE : RECOMMENDATION_EXAMPLES).toList();
+        for (var detail : examples) {
+            var card = detail.recommendation();
+            answer.append("\n\n**").append(escape(card.title())).append("**\n").append(escape(card.explanation()));
+            if (path != null || examples.size() == 1) answer.append("\nСледующий шаг: ").append(escape(card.action())).append('.');
+            if (path != null) answer.append("\nСтатус решения: ").append(switch (card.status()) {
+                case PENDING -> "ожидает рассмотрения";
+                case APPROVED -> "согласовано аналитически";
+                case REJECTED -> "отклонено";
+                case POSTPONED -> "отложено";
+            }).append('.');
+            var files = detail.objects().stream().filter(file -> path == null || path.equals(file.path())).toList();
+            for (var file : files.stream().sorted(java.util.Comparator.comparing(entry -> entry.role() != Recommendation.Role.KEEP))
+                    .limit(focus.fullList() ? Long.MAX_VALUE : 3).toList()) {
+                String name = nameCounts.getOrDefault(fileName(file.path()), 0L) > 1 ? file.path() : displayPath(file.path(), focus);
+                answer.append("\n- `").append(escape(name)).append("` — ").append(switch (file.role()) {
+                    case KEEP -> "сохраняемый экземпляр";
+                    case REVIEW -> "ручная проверка";
+                    case REMOVAL_CANDIDATE -> "кандидат на устранение";
+                    case ARCHIVE_CANDIDATE -> "кандидат на архивную копию";
+                }).append('.');
+                if (file.role() == Recommendation.Role.KEEP || card.type() == Recommendation.Type.REVIEW_REQUIRED || path != null) {
+                    answer.append(' ').append(escape(file.roleReason()));
+                }
+                if (path == null && file.agingScore() != null) answer.append(" S=")
+                        .append(formatMetric(file.agingScore().toString())).append('.');
+                if (focus.hashes() && file.sha256() != null) answer.append(" SHA-256: `").append(escape(file.sha256())).append("`.");
+                if (file.eligibility() != null && card.execution().applicable() && path != null) {
+                    answer.append(" Исполнение: ").append(eligibilityLabel(file.eligibility().name())).append('.');
+                }
+                var individual = file.restrictions().stream().filter(reason -> !common.contains(reason))
+                        .filter(reason -> !syntheticCommon || reason != Recommendation.Restriction.SYNTHETIC_AUDIT).toList();
+                if (!individual.isEmpty()) answer.append(" Ограничения: ").append(restrictionNames(individual)).append('.');
+            }
+            if (!focus.fullList() && files.size() > 3) answer.append("\nПоказано 3 из ").append(files.size()).append(" объектов этой карточки.");
+            if (path != null && !card.requiredChecks().isEmpty()) answer.append("\nПеред решением проверьте: ")
+                    .append(card.requiredChecks().stream().map(check -> checkLabel(check.name()))
+                            .collect(java.util.stream.Collectors.joining(", "))).append('.');
+        }
+        if (evidence.size() > examples.size()) answer.append("\n\nПоказано ").append(examples.size()).append(" из ")
+                .append(evidence.size()).append(" карточек. Итоги выше рассчитаны по полному набору.");
+        if (path == null && examples.size() > 1) {
+            var actions = evidence.stream().map(detail -> detail.recommendation().action()).distinct().limit(2).toList();
+            if (actions.size() == 1) answer.append("\n\nСледующий шаг: ").append(escape(actions.getFirst())).append('.');
+        }
+    }
+
+    private static String restrictionNames(java.util.Collection<Recommendation.Restriction> restrictions) {
+        return restrictions.stream().map(reason -> restrictionLabel(reason.name())).distinct()
+                .collect(java.util.stream.Collectors.joining(", "));
+    }
+
+    private static String displayPath(String path, AnswerFocus focus) {
+        return focus.paths() || focus.fullList() ? path : fileName(path);
+    }
+
+    private static String fileName(String path) {
+        return path.substring(path.lastIndexOf('/') + 1);
+    }
+
+    private static String cardCount(int count) {
+        return count + " " + russianPlural(count, "карточка", "карточки", "карточек");
+    }
+
+    private static String fileCount(long count) {
+        return count + " " + russianPlural((int) (count % 100), "файл", "файла", "файлов");
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " Б";
+        double value = bytes;
+        String[] units = {"Б", "КиБ", "МиБ", "ГиБ", "ТиБ"};
+        int i = 0;
+        while (value >= 1024 && i < units.length - 1) {
+            value /= 1024;
+            i++;
+        }
+        return BigDecimal.valueOf(value).setScale(1, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()
+                .replace('.', ',') + " " + units[i];
+    }
+
+    private static void appendVolumes(StringBuilder answer, List<Recommendation.Detail> evidence) {
+        answer.append("\n\n**Объёмы по указанным карточкам**");
+        appendVolume(answer, "Условная экономия", evidence, Recommendation::potentialSavingsBytes);
+        appendVolume(answer, "Исполнимая экономия", evidence, Recommendation::executableSavingsBytes);
+        appendVolume(answer, "Объём рекомендованных архивных копий", evidence, Recommendation::archiveBytes);
+        appendVolume(answer, "Объём ручной проверки", evidence.stream()
+                .filter(detail -> detail.recommendation().type() == Recommendation.Type.REVIEW_REQUIRED).toList(),
+                Recommendation::totalBytes);
+    }
+
+    private static void appendVolume(StringBuilder answer, String label, List<Recommendation.Detail> evidence,
+                                     java.util.function.Function<Recommendation, Long> field) {
+        var known = evidence.stream().map(Recommendation.Detail::recommendation).map(field)
+                .filter(java.util.Objects::nonNull).mapToLong(Long::longValue).summaryStatistics();
+        long unknown = evidence.size() - known.getCount();
+        answer.append("\n- ").append(label).append(": ");
+        if (unknown > 0 && known.getSum() == 0) answer.append("не определена");
+        else answer.append(formatBytes(known.getSum()));
+        if (unknown > 0) answer.append(" (без оценки: ").append(cardCount((int) unknown)).append(')');
+        answer.append('.');
+    }
+
+    private static String recommendationTypeLabel(Recommendation.Type type) {
+        return switch (type) {
+            case DELETE -> "Кандидаты на удаление";
+            case ARCHIVE -> "Архивные копии";
+            case REMOVE_DUPLICATES -> "Точные дубликаты";
+            case REVIEW_REQUIRED -> "Ручная проверка";
+            case REVIEW_SIMILAR_FILES -> "Похожие документы";
+            case KEEP -> "Сохранение";
+        };
+    }
+
     static final String INSTRUCTIONS = """
             Верни только JSON-объект вида {"claims":[{"tool":"имя инструмента","pointer":"/JSON/Pointer/к/полю","subjectPointer":"/JSON/Pointer/к/пути/или/id","kind":"FACT|CALCULATION|RELATION|LIMITATION|RECOMMENDATION|NEXT_CHECK"}]}.
             Указывай только JSON Pointer на скалярное значение, которое действительно вернул названный инструмент.
@@ -448,7 +800,7 @@ final class ResearchAnswerVerifier {
                 .append("- **S — итоговая оценка старения:** ").append(numberOrUnknown(s)).append("\n");
 
         answer.append("\n### История использования\n\n");
-        appendFact(answer, "Подтверждённые обращения", scalar(file, "/metadata/audit/successfulReads"));
+        appendFact(answer, "Чтения по журналу", scalar(file, "/metadata/audit/successfulReads"));
         appendFact(answer, "Последнее подтверждённое обращение", scalar(file, "/metadata/audit/lastReadTime"));
         appendFact(answer, "Период журнала", period(scalar(file, "/metadata/audit/coverageStart"),
                 scalar(file, "/metadata/audit/coverageEnd")));
@@ -475,7 +827,10 @@ final class ResearchAnswerVerifier {
             answer.append("- Итоговая оценка зависит от U; поскольку подтверждённое значение U/S отсутствует, вывод о степени старения ограничен.\n");
             limitationAdded = true;
         }
-        if (!"VERIFIED".equals(quality)) {
+        if ("SYNTHETIC".equals(quality)) {
+            answer.append("- Оценка относится к демонстрационному сценарию. Журнал не подтверждает реальные обращения и не разрешает операции над файлами.\n");
+            limitationAdded = true;
+        } else if (!"VERIFIED".equals(quality)) {
             answer.append("- Журнал обращений не подтверждён как полный и достоверный; число зарегистрированных чтений может не отражать фактическое использование.\n");
             limitationAdded = true;
         }
@@ -557,6 +912,7 @@ final class ResearchAnswerVerifier {
                 if (edge.has(field)) item.set(field, edge.path(field));
             }
             item.put("proofCount", edge.path("evidence").isArray() ? edge.path("evidence").size() : 0);
+            item.put("unknownOrigin", unknownReferenceOrigin(edge));
             links.add(item);
         }
         compact.set("directLinks", links);
@@ -605,7 +961,7 @@ final class ResearchAnswerVerifier {
             String request = question == null ? "" : question.substring(0, Math.min(question.length(), 1200));
             return "Запрос: " + request + "\nКомпактные доказательства выбранного документа (JSON):\n"
                     + mapper.writeValueAsString(compact)
-                    + "\nДай только краткий аналитический вывод без имён, путей и чисел: укажи, подтверждают ли данные входящие зависимости и есть ли основания ожидать последствия архивирования. Различай явные ссылки и сходство. Не утверждай отсутствие риска при неполном графе. Не добавляй факты, которых нет в сводке.";
+                    + "\nКратко объясни направления связей и полноту графа. Различай явные ссылки, связи неизвестного происхождения и сходство. Не считай unknownOrigin подтверждением явной ссылки. Не добавляй факты, которых нет в сводке.";
         } catch (Exception exception) {
             return "Не удалось подготовить компактные доказательства связей.";
         }
@@ -628,6 +984,7 @@ final class ResearchAnswerVerifier {
             for (var field : counts.properties()) {
                 String label = switch (field.getKey()) {
                     case "DOCUMENT_REFERENCE" -> "Явные ссылки между документами";
+                    case "REFERENCE_SOURCE_UNKNOWN" -> "Связи с неизвестным происхождением";
                     case "IDENTICAL_CONTENT" -> "Связи точных копий по SHA-256";
                     case "SHARED_IDENTIFIERS" -> "Общие отпечатки идентификаторов";
                     case "SHARED_FRAGMENTS" -> "Общие текстовые фрагменты";
@@ -638,15 +995,16 @@ final class ResearchAnswerVerifier {
         }
 
         JsonNode directLinks = data.path("directLinks");
-        answer.append("\n### Примеры явных ссылок\n\n");
+        answer.append("\n### Примеры направленных связей\n\n");
         if (directLinks.isArray() && !directLinks.isEmpty()) {
             for (JsonNode link : directLinks) {
                 answer.append("- `").append(escape(link.path("fromPath").asString(""))).append("` → `")
-                        .append(escape(link.path("toPath").asString(""))).append("`\n");
+                        .append(escape(link.path("toPath").asString(""))).append("` — ")
+                        .append(relationLabel(link.path("kind").asString(""))).append(".\n");
             }
-            long totalLinks = counts.path("DOCUMENT_REFERENCE").asLong();
+            long totalLinks = counts.path("DOCUMENT_REFERENCE").asLong() + counts.path("REFERENCE_SOURCE_UNKNOWN").asLong();
             if (totalLinks > directLinks.size()) answer.append("- Показано ").append(directLinks.size()).append(" из ")
-                    .append(totalLinks).append(" явных ссылок.\n");
+                    .append(totalLinks).append(" направленных связей.\n");
         } else if (data.path("complete").asBoolean()) {
             answer.append("Явных ссылок в полном полученном графе не обнаружено.\n");
         } else {
@@ -658,6 +1016,10 @@ final class ResearchAnswerVerifier {
     }
 
     String renderDependencyAnalysis(List<Entry> evidence) {
+        return renderDependencyAnalysis(evidence, ResearchPlanner.answerFocus(""));
+    }
+
+    String renderDependencyAnalysis(List<Entry> evidence, AnswerFocus focus) {
         JsonNode file = evidenceFor(evidence, "getFileEvidence");
         JsonNode research = evidenceFor(evidence, "getDependencyResearch");
         if (file == null) return "## Анализ связей документа\n\nНе удалось получить проверенные сведения о выбранном документе.";
@@ -666,31 +1028,30 @@ final class ResearchAnswerVerifier {
                 .append("**Краткий вывод.** ");
         JsonNode directLinks = file.path("directLinks");
         boolean incoming = false;
-        boolean outgoing = false;
         if (directLinks.isArray()) for (JsonNode edge : directLinks) {
             incoming |= "INCOMING".equals(scalar(edge, "/direction"));
-            outgoing |= "OUTGOING".equals(scalar(edge, "/direction"));
         }
         boolean graphComplete = research != null && research.path("sourceGraphComplete").asBoolean(false);
-        if (incoming) answer.append("Найдены документы с явными ссылками на выбранный файл; его архивирование может нарушить доступность цели этих ссылок.");
+        if (incoming) answer.append("На выбранный файл ссылаются другие документы. Происхождение каждой показанной связи указано ниже.");
         else if (Boolean.TRUE.equals(file.path("directLinksComplete").asBoolean(false)) && graphComplete) {
             answer.append("В полном графе не найдено входящих ссылок на выбранный файл.");
         } else answer.append("Во возвращённых данных входящих ссылок не найдено, но из-за неполноты графа исключить их нельзя.");
-        answer.append("\n\n## Выбранный документ\n\n").append(selected == null ? "Путь не указан источником." : "`" + escape(selected) + "`");
+        answer.append("\n\n**Документ:** ").append(selected == null ? "путь не указан источником" : "`" + escape(displayPath(selected, focus)) + "`");
 
         int directCount = file.path("directLinkCount").asInt();
-        answer.append("\n\n## Явные ссылки и зависимости\n\nВсего найдено **").append(directCount).append(" ")
+        answer.append("\n\n**Прямые связи:** найдено ").append(directCount).append(" ")
                 .append(russianPlural(directCount, "прямую ссылку", "прямые ссылки", "прямых ссылок"))
-                .append("** (входящих и исходящих).");
+                .append(" (входящих и исходящих).");
         if (directLinks.isArray() && !directLinks.isEmpty()) {
-            int shown = Math.min(15, directLinks.size());
+            int shown = focus.fullList() ? directLinks.size() : Math.min(4, directLinks.size());
             answer.append("\n");
             for (int i = 0; i < shown; i++) {
                 JsonNode edge = directLinks.get(i);
                 String from = scalar(edge, "/fromPath");
                 String to = scalar(edge, "/toPath");
-                answer.append("- В документе `").append(escape(from == null ? "путь не указан" : from))
-                        .append("` обнаружена ссылка на `").append(escape(to == null ? "путь не указан" : to)).append("`.\n");
+                answer.append("- `").append(escape(from == null ? "путь не указан" : displayPath(from, focus)))
+                        .append("` → `").append(escape(to == null ? "путь не указан" : displayPath(to, focus))).append("` — ")
+                        .append(unknownReferenceOrigin(edge) ? "связь с неизвестным происхождением" : "явная ссылка").append(".\n");
             }
             if (directCount > shown) answer.append("- Показано ").append(shown).append(" из ").append(directCount).append(" ссылок.\n");
         } else answer.append(" Прямых ссылок в полученном списке нет.\n");
@@ -712,45 +1073,18 @@ final class ResearchAnswerVerifier {
                 int shown = 0;
                 for (JsonNode path : paths) {
                     String targetPath = scalar(path, "/targetPath");
-                    if (targetPath == null || targetPath.equals(selected) || shown >= 8) continue;
-                    answer.append("- `").append(escape(targetPath)).append("` — ")
+                    if (targetPath == null || targetPath.equals(selected) || !focus.fullList() && shown >= 3) continue;
+                    answer.append("- `").append(escape(displayPath(targetPath, focus))).append("` — ")
                             .append(path.path("depth").asInt()).append(" ")
                             .append(russianPlural(path.path("depth").asInt(), "переход", "перехода", "переходов"))
-                            .append(".\n");
+                            .append(hasUnknownReferenceStep(path) ? " (есть связь с неизвестным происхождением).\n" : ".\n");
                     shown++;
                 }
                 if (targets.size() > shown) answer.append("- Ещё ").append(targets.size() - shown).append(" связанных документов опущено в кратком списке.\n");
             }
         }
 
-        JsonNode related = file.path("relationships");
-        int relationCount = file.path("relationshipCount").asInt();
-        answer.append("\n## Другие совпадения\n\nНайдено **").append(relationCount)
-                .append(" дополнительных связей по содержимому или признакам**.");
-        if (related.isArray() && !related.isEmpty()) {
-            Map<String, Integer> relationTypes = new LinkedHashMap<>();
-            for (JsonNode relation : related) relationTypes.merge(relationLabel(scalar(relation, "/kind")), 1, Integer::sum);
-            answer.append(" Типы совпадений в показанной выборке:\n");
-            relationTypes.forEach((type, count) -> answer.append("- ").append(type).append(" — ").append(count).append(".\n"));
-            answer.append("Примеры документов:\n");
-            for (int i = 0; i < Math.min(8, related.size()); i++) {
-                JsonNode relation = related.get(i);
-                String relatedPath = scalar(relation, "/path");
-                answer.append("- `").append(escape(relatedPath == null ? "путь не указан" : relatedPath)).append("` — ")
-                        .append(relationLabel(scalar(relation, "/kind"))).append("; основание: ")
-                        .append(escape(scalar(relation, "/basis") == null ? "не указано" : scalar(relation, "/basis")));
-                String matches = scalar(relation, "/sharedFragments");
-                if (matches != null && !"0".equals(matches)) answer.append(" (общих отпечатков: ").append(matches).append(")");
-                answer.append(".\n");
-            }
-            if (related.size() > 8 || relationCount > related.size()) answer.append("Показана ограниченная выборка; полное число связей приведено выше.\n");
-        } else answer.append(" Совпадения по содержимому не обнаружены.\n");
-        answer.append("Совпадение содержимого, идентификаторов или текстовых фрагментов само по себе не доказывает зависимость.\n");
-
-        answer.append("\n## Последствия и ограничения\n\n");
-        if (incoming) answer.append("Перед архивированием проверьте документы, ссылающиеся на этот файл, и замену/перенаправление ссылок. Это возможный риск, а не подтверждение того, что операция обязательно нарушит процесс.\n");
-        else answer.append("По имеющимся данным нельзя подтвердить последствия для других документов от входящих ссылок; при неполном графе отсутствие риска не установлено.\n");
-        if (outgoing) answer.append("У выбранного документа также есть исходящие ссылки; проверьте доступность связанных целей после архивирования.\n");
+        answer.append("\n## Ограничения покрытия\n\n");
         boolean limitations = false;
         if (research != null && research.path("limitations").isArray()) for (JsonNode item : research.path("limitations")) {
             if (!item.isString()) continue;
@@ -761,13 +1095,22 @@ final class ResearchAnswerVerifier {
             answer.append("- Список прямых ссылок ограничен; общее число связей может быть больше показанного списка.\n");
             limitations = true;
         }
-        if (!file.path("relationshipsComplete").asBoolean(false)) {
-            answer.append("- Анализ совпадений по содержимому неполон.\n");
-            limitations = true;
-        }
         if (!limitations) answer.append("Граф и список связей в полученном результате отмечены как полные.\n");
-        answer.append("\n**Рекомендация:** перед архивированием проверьте подтверждённые входящие ссылки, доступность исходящих целей и ограничения графа; совпадения по содержимому используйте только как повод для проверки.");
         return answer.toString();
+    }
+
+    private static boolean unknownReferenceOrigin(JsonNode edge) {
+        for (JsonNode proof : edge.path("evidence")) {
+            if ("REFERENCE_SOURCE_UNKNOWN".equals(proof.path("kind").asString(""))) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasUnknownReferenceStep(JsonNode path) {
+        for (JsonNode edge : path.path("edges")) {
+            if (unknownReferenceOrigin(edge)) return true;
+        }
+        return false;
     }
 
     private static JsonNode evidenceFor(List<Entry> evidence, String tool) {
@@ -778,6 +1121,7 @@ final class ResearchAnswerVerifier {
         if (kind == null) return "тип связи не указан";
         return switch (kind) {
             case "DOCUMENT_REFERENCE" -> "явная ссылка на документ";
+            case "REFERENCE_SOURCE_UNKNOWN" -> "связь с неизвестным происхождением";
             case "IDENTICAL_CONTENT" -> "точная копия (совпадает SHA-256)";
             case "SHARED_IDENTIFIERS" -> "совпали отпечатки идентификаторов";
             case "SHARED_FRAGMENTS" -> "совпали текстовые фрагменты";
@@ -1039,8 +1383,9 @@ final class ResearchAnswerVerifier {
 
     private static String eligibilityLabel(String value) {
         return switch (value) {
+            case "AVAILABLE" -> "доступно после отдельного подтверждения";
             case "NEEDS_REVIEW" -> "требуется дополнительная проверка";
-            case "BLOCKED" -> "обнаружены условия, блокирующие устранение копии";
+            case "BLOCKED" -> "действуют запреты на операцию";
             case "UNSUPPORTED" -> "источник не поддерживает соответствующее действие";
             default -> "допустимость действия не подтверждена";
         };
@@ -1052,6 +1397,7 @@ final class ResearchAnswerVerifier {
             case "DEPENDENCY" -> "обнаружена зависимость документа";
             case "GRAPH_INCOMPLETE" -> "граф зависимостей неполон";
             case "RECENT_AUDIT_READ" -> "зафиксировано недавнее чтение";
+            case "SYNTHETIC_AUDIT" -> "операция заблокирована для демонстрационного аудита";
             case "RECENT_FILESYSTEM_ACCESS_HINT" -> "есть сигнал недавнего доступа";
             case "RETENTION_UNKNOWN" -> "срок хранения не установлен";
             case "RESCAN_REQUIRED" -> "требуется повторное сканирование";
@@ -1175,7 +1521,9 @@ final class ResearchAnswerVerifier {
     private static void appendMetricExplanation(StringBuilder answer, JsonNode file, String metric, String value) {
         if ("U".equals(metric)) {
             String basis = scalar(file, "/assessment/evidence/usageBasis");
-            String explanation = switch (basis == null ? "" : basis) {
+            String explanation = "SYNTHETIC".equals(scalar(file, "/assessment/evidence/auditQuality"))
+                    ? "коэффициент рассчитан по синтетическим событиям и границам демонстрационного сценария"
+                    : switch (basis == null ? "" : basis) {
                 case "RECENT_AUDIT_READ" -> "коэффициент использования определён по подтверждённому недавнему чтению из журнала";
                 case "AUDIT_INACTIVITY" -> "коэффициент рассчитан по подтверждённому периоду без чтений в журнале";
                 case "NO_AUDIT" -> "подходящего журнала обращений нет, поэтому коэффициент неизвестен";
@@ -1264,6 +1612,7 @@ final class ResearchAnswerVerifier {
         if (quality == null) return "не указана";
         return switch (quality) {
             case "VERIFIED" -> "подтверждён";
+            case "SYNTHETIC" -> "синтетический, проверен для демонстрационного сценария";
             case "INCOMPLETE" -> "неполный";
             case "INVALID" -> "содержит некорректные сведения";
             case "NOT_PROVIDED" -> "не предоставлен источником";
@@ -1273,6 +1622,10 @@ final class ResearchAnswerVerifier {
 
     private static String humanReason(String reason) {
         return switch (reason) {
+            case "AUDIT_SYNTHETIC_JOURNAL_PINNED" -> "отпечаток журнала совпал с указанным в демонстрационном подключении";
+            case "AUDIT_SYNTHETIC_NOT_ENABLED" -> "демонстрационный режим выключен";
+            case "AUDIT_SYNTHETIC_NOT_VALIDATED" -> "демонстрационный журнал не прошёл проверку";
+            case "AUDIT_PARTIAL_HISTORY" -> "источник предоставил частичный журнал";
             case "RECENT_READ" -> "зафиксировано недавнее чтение";
             case "NO_READS_OVER_UNUSED_WINDOW" -> "чтений не было в течение применённого периода наблюдения";
             case "NO_READS_OVER_COOLING_WINDOW" -> "в журнале нет чтений за период снижающейся активности";
