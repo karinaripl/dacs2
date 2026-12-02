@@ -1,9 +1,10 @@
 import { useState } from 'react'
 import { ArrowRight, Check, ChevronDown, CircleHelp, FileSearch, GitBranch, MessageCircle, RotateCcw, Send, ShieldAlert, Sparkles } from 'lucide-react'
-import { AnimatePresence, motion } from 'framer-motion'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { agentScenarios } from '../data/demo'
 
 export function AgentLab() {
+  const reduceMotion = useReducedMotion()
   const [scenarioIndex, setScenarioIndex] = useState(0)
   const [evidenceOpen, setEvidenceOpen] = useState(true)
   const [history, setHistory] = useState<string[]>([])
@@ -31,7 +32,7 @@ export function AgentLab() {
           <div className="research-thread" aria-live="polite">
             <div className="user-message"><span>Вы</span><p>{scenario.question}</p></div>
             <div className="research-status"><span className="status-check"><Check size={12} /></span> Проверены документы <i /> Сверены сигналы <i /> Подготовлено объяснение</div>
-            <AnimatePresence mode="wait"><motion.div key={scenarioIndex} className="research-answer" initial={{ opacity: 0, y: 7 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: .22 }}>
+            <AnimatePresence mode="wait"><motion.div key={scenarioIndex} className="research-answer" initial={reduceMotion ? false : { opacity: 0, y: 7 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: reduceMotion ? 0 : .22 }}>
               <div className="answer-title"><Sparkles size={15} /><h3>{scenario.title}</h3></div><p className="answer-summary">{scenario.summary}</p>
               <div className="answer-cards"><div className="answer-facts"><div className="answer-card-label"><FileSearch size={14} /> ОСНОВАНИЯ</div>{scenario.evidence.map((fact) => <div className="fact-line" key={fact}><Check size={13} /><span>{fact}</span></div>)}</div><div className="answer-limits"><div className="answer-card-label"><ShieldAlert size={14} /> ОГРАНИЧЕНИЯ</div><p>{scenario.limits}</p></div></div>
               <div className="next-actions"><b>Что проверить дальше</b>{scenario.suggestions.map((suggestion) => <span key={suggestion}><ArrowRight size={13} /> {suggestion}</span>)}</div>

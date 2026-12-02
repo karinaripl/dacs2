@@ -8,27 +8,41 @@ export const files: DemoFile[] = [
   { name: 'Техническое задание — экспорт.docx', path: '/Инженерия/Передача/', kind: 'DOCX', size: '736 КБ', age: 'обновлён 8 мес. назад', state: 'Связан с 3 документами', hash: '71d2…a801' },
 ]
 
+export const demoSummary = {
+  documents: files.length,
+  exactDuplicateFiles: 2,
+  personalDataReview: 1,
+  pendingRecommendations: 2,
+}
+
 export const folderTree = [
-  { label: 'Корпоративные', count: '1 248', depth: 0 }, { label: 'Политики', count: '86', depth: 1 },
-  { label: 'Проекты', count: '3 912', depth: 0 }, { label: 'Север', count: '214', depth: 1 },
-  { label: 'Финансы', count: '632', depth: 0 }, { label: 'Архив', count: '2 081', depth: 0 },
+  { label: 'Корпоративные', count: '1', depth: 0 }, { label: 'Политики', count: '1', depth: 1 },
+  { label: 'Проекты', count: '1', depth: 0 }, { label: 'Север', count: '1', depth: 1 },
+  { label: 'Финансы', count: '1', depth: 0 }, { label: 'Архив', count: '1', depth: 0 },
+  { label: 'Инженерия', count: '1', depth: 0 },
 ]
 
 export const relationNodes = [
-  { id: 'spec', label: 'Техническое задание', x: 15, y: 49, tone: 'soft' },
-  { id: 'contract', label: 'Договор проекта', x: 50, y: 25, tone: 'yellow' },
-  { id: 'handover', label: 'Акт передачи', x: 83, y: 48, tone: 'soft' },
-  { id: 'budget', label: 'Бюджет Q4', x: 50, y: 76, tone: 'dark' },
+  { id: 'policy', label: 'Политика хранения v3', x: 24, y: 25, tone: 'soft' },
+  { id: 'policy-copy', label: 'Копия политики', x: 76, y: 25, tone: 'accent' },
+  { id: 'spec', label: 'Техническое задание', x: 24, y: 76, tone: 'soft' },
+  { id: 'contract', label: 'Договор проекта Север', x: 50, y: 51, tone: 'dark' },
+  { id: 'budget', label: 'Сводный бюджет Q4', x: 76, y: 76, tone: 'soft' },
+]
+
+export const relationEdges = [
+  { from: 'policy', to: 'policy-copy', kind: 'IDENTICAL_CONTENT', basis: 'одинаковый SHA‑256' },
+  { from: 'spec', to: 'contract', kind: 'DOCUMENT_REFERENCE', basis: 'ссылка в документе' },
+  { from: 'contract', to: 'budget', kind: 'SHARED_FRAGMENTS', basis: 'общие фрагменты текста' },
 ]
 
 export const features = [
-  { title: 'Структура хранилища', eyebrow: 'ОБЗОР ИСТОЧНИКОВ', body: 'Соберите целостное представление о путях, типах и составе документов в подключённых хранилищах.', view: 'storage' },
-  { title: 'Актуальность и использование', eyebrow: 'ИСТОРИЯ ОБРАЩЕНИЙ', body: 'Сопоставляйте метаданные документов с подтверждёнными событиями чтения и доступным периодом аудита.', view: 'freshness' },
-  { title: 'Точные дубликаты', eyebrow: 'СОВПАДЕНИЕ СОДЕРЖИМОГО', body: 'Находите файлы с одинаковым SHA‑256 и учитывайте, что одинаковое содержимое не означает одинаковые ограничения хранения.', view: 'duplicates' },
-  { title: 'Граф зависимостей', eyebrow: 'СВЯЗИ МЕЖДУ ДОКУМЕНТАМИ', body: 'Изучайте найденные связи и их основания перед тем, как принимать решение по отдельному файлу.', view: 'graph' },
-  { title: 'Чувствительные данные', eyebrow: 'СИГНАЛЫ ДЛЯ ПРОВЕРКИ', body: 'Выделяйте документы, в которых обнаружены чувствительные фрагменты, для дальнейшей проверки ответственным специалистом.', view: 'sensitive' },
-  { title: 'Рекомендации', eyebrow: 'ОБОСНОВАННЫЕ ДЕЙСТВИЯ', body: 'Получайте список предварительных действий с указанием доказательств, ограничений и необходимых проверок.', view: 'recommendations' },
-  { title: 'Исследовательский агент', eyebrow: 'ВОПРОСЫ ПО ДАННЫМ', body: 'Исследуйте выводы в диалоге: агент связывает ответ с доступными доказательствами и объясняет пределы анализа.', view: 'agent' },
+  { title: 'Обзор хранилища', eyebrow: 'СБОРЫ ИСТОЧНИКОВ', body: 'Обзор DACS сводит состояние подключений, последние завершённые сборы, файлы и вопросы, требующие внимания.', view: 'storage', id: 'overview' },
+  { title: 'Актуальность документов', eyebrow: 'ИСТОРИЯ ОБРАЩЕНИЙ', body: 'Core рассчитывает U и S по доступным данным аудита. Если журнал отсутствует или его покрытие не подтверждено, значение не подменяется предположением.', view: 'freshness', id: 'freshness' },
+  { title: 'Точные дубликаты', eyebrow: 'СОВПАДЕНИЕ СОДЕРЖИМОГО', body: 'Одинаковый SHA‑256 показывает совпадение содержимого. Рекомендация отдельно учитывает роли файлов и условия перед любым действием.', view: 'duplicates', id: 'duplicates' },
+  { title: 'Граф зависимостей', eyebrow: 'ТИПЫ СВЯЗЕЙ И ИХ ОСНОВАНИЯ', body: 'Граф показывает ссылки из документов, неизвестные ссылки и связи по общему содержимому: SHA‑256, фрагментам текста или отпечаткам идентификаторов.', view: 'graph', id: 'graph' },
+  { title: 'Персональные данные', eyebrow: 'РЕЗУЛЬТАТЫ ПРОВЕРКИ ПДН', body: 'Страница проверки показывает категории находок и состояние анализа. Содержимое найденных значений не раскрывается в сводке.', view: 'sensitive', id: 'personal-data' },
+  { title: 'Рекомендации', eyebrow: 'ОЧЕРЕДЬ РЕШЕНИЙ', body: 'Пользователь рассматривает рекомендации, изучает основание, затронутые файлы и ограничения, а затем принимает или откладывает решение.', view: 'recommendations', id: 'recommendations' },
 ]
 
 export const agentScenarios = [
