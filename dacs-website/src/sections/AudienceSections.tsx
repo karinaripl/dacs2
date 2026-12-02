@@ -1,17 +1,24 @@
-import { ArrowUpRight, Check, LockKeyhole, ScanSearch, ShieldCheck } from 'lucide-react'
+import { ArrowUpRight, Check, LockKeyhole, ScanSearch, ShieldCheck, Database, Server, Network, UserRound, Search, Clock3 } from 'lucide-react'
+import { useState } from 'react'
 import { Brand } from '../components/Brand'
 import { config } from '../config'
 import { Heading } from './ProductSections'
+import { ProductTour, type PageId } from '../components/ProductTour'
 
 export function UseCases() {
-  const roles = [
-    ['01', 'IT-директорам', 'Понять структуру хранилищ и увидеть области для предметного разговора об управлении данными.'],
-    ['02', 'Системным администраторам', 'Разобраться в источниках, метаданных, истории и связях между документами.'],
-    ['03', 'Управлению данными', 'Сопоставить актуальность, избыточность и контекст хранения.'],
-    ['04', 'Информационной безопасности', 'Выделять чувствительные данные и проверять доказательства находок.'],
-    ['05', 'Руководителям подразделений', 'Понимать, какие документы требуют внимания команды и почему.'],
+  const [selected, setSelected] = useState(0)
+  const roles: { role: string; need: string; capability: string; page: PageId; icon: typeof Database }[] = [
+    { role: 'CIO', need: 'Сокращение затрат на хранение.', capability: 'DACS показывает состав выбранных файловых и S3-хранилищ, точные дубликаты и очередь рекомендаций. Фактическая экономия не гарантируется и зависит от решения владельцев данных.', page: 'overview', icon: Database },
+    { role: 'Руководитель ИТ-инфраструктуры', need: 'Оптимизация вычислительных ресурсов.', capability: 'В MVP доступны подключения к файловой системе и S3/MinIO и сбор метаданных. Мониторинга вычислительных ресурсов и автоматической оптимизации инфраструктуры нет.', page: 'sources', icon: Server },
+    { role: 'Администратор баз данных', need: 'Анализ активности объектов БД.', capability: 'DACS учитывает доступные события аудита для файловых источников и S3. Подключение произвольных баз данных и анализ их объектов текущим MVP не поддерживаются.', page: 'search', icon: Search },
+    { role: 'Архитектор данных', need: 'Контроль зависимостей и пайплайнов.', capability: 'Граф показывает извлечённые ссылки, точные совпадения содержимого и потенциальное сходство файлов. Оркестрация или мониторинг пайплайнов не заявляются.', page: 'dependencies', icon: Network },
+    { role: 'Data Owner', need: 'Безопасное подтверждение удаления.', capability: 'Очередь рекомендаций позволяет рассмотреть основания и зафиксировать решение. Совпадение или низкая активность сами по себе не подтверждают безопасность удаления; автономного удаления нет.', page: 'recommendations', icon: UserRound },
+    { role: 'Специалист ИБ', need: 'Контроль чувствительных данных.', capability: 'Раздел ПДн показывает статусы и категории находок. Сводка не раскрывает исходные значения, а полнота проверки зависит от поддерживаемых форматов.', page: 'pii', icon: ShieldCheck },
+    { role: 'Специалист по защите данных', need: 'Контроль сроков хранения (152-ФЗ).', capability: 'Шаблоны задают условия сопоставления и срок хранения; страницы показывают найденные правила и ограничения. Это инструмент обзора, не заключение о соблюдении 152-ФЗ.', page: 'retention', icon: Clock3 },
   ]
-  return <section className="section roles-section"><div className="section-shell roles-shell"><div><Heading label="ДЛЯ КОМАНД, ОТВЕЧАЮЩИХ ЗА ДАННЫЕ" title={<>Одна аналитика.<br /><em>Разные решения.</em></>} copy="DACS помогает ролям говорить об одном хранилище на понятном им языке." /><div className="roles-footnote"><span><Check size={14} /></span> Подходит организациям со сложным составом корпоративных хранилищ</div></div><div className="role-list">{roles.map(([number, role, text]) => <article key={number}><span>{number}</span><div><h3>{role}</h3><p>{text}</p></div><ArrowUpRight size={16} /></article>)}</div></div></section>
+  const item = roles[selected]
+  const Icon = item.icon
+  return <section className="section roles-section"><div className="section-shell"><div className="roles-heading"><Heading label="ПОЛЬЗОВАТЕЛИ И ИХ ПОТРЕБНОСТИ" title={<>Одна аналитика.<br /><em>Разные решения.</em></>} copy="Потребность роли — это задача команды. Ниже отдельно показано, что действительно доступно в текущем DACS MVP." /><div className="roles-footnote"><span><Check size={14} /></span> Демонстрация работает на синтетических данных</div></div><div className="role-explorer"><div className="role-selector" role="tablist" aria-label="Роли пользователей">{roles.map((entry, index) => <button key={entry.role} role="tab" aria-selected={selected === index} className={selected === index ? 'active' : ''} onClick={() => setSelected(index)}><span>0{index + 1}</span><b>{entry.role}</b><ArrowUpRight size={16} /></button>)}</div><div className="role-detail" role="tabpanel"><div className="role-need"><small>ПОТРЕБНОСТЬ РОЛИ</small><Icon size={22} /><h3>{item.need}</h3></div><div className="role-capability"><span className="role-capability-label"><Check size={14} /> ВОЗМОЖНОСТИ ТЕКУЩЕГО DACS</span><p>{item.capability}</p></div><ProductTour initialPage={item.page} /><p className="role-demo-note">Раздел интерфейса меняется вместе с выбранной ролью. Данные и действия остаются демонстрационными.</p></div></div></div></section>
 }
 
 export function SourcesSecurity() {
