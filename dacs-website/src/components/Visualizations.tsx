@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { useState } from 'react'
-import { ArrowUpRight, Check, ChevronRight, CircleHelp, FileSearch, ShieldAlert } from 'lucide-react'
+import { Archive, ArrowUpRight, Check, ChevronRight, CircleHelp, Clock3, Database, FileSearch, GitBranch, LayoutDashboard, Search, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion'
 import { demoSummary, files, folderTree, relationEdges, relationNodes } from '../data/demo'
 
@@ -29,10 +29,21 @@ function Chart() {
 }
 
 export function ProductPreview() {
+  const sidebarItems = [
+    { label: 'Обзор', icon: LayoutDashboard, active: true },
+    { label: 'Источники данных', icon: Database },
+    { label: 'Персональные данные', icon: ShieldCheck },
+    { label: 'Сроки хранения', icon: Clock3 },
+    { label: 'Поиск документов', icon: Search },
+    { label: 'Шаблоны документов', icon: FileSearch },
+    { label: 'Граф зависимостей', icon: GitBranch },
+    { label: 'Рекомендации', icon: FileSearch },
+    { label: 'Архив', icon: Archive },
+  ]
   return <div className="product-window">
     <div className="window-top"><div className="window-dots"><i /><i /><i /></div><span className="window-title">DACS <b>/</b> Рабочее пространство</span><span className="window-state"><i /> Демонстрационные данные</span></div>
     <div className="window-body">
-      <aside className="window-sidebar"><div className="window-brand-mini"><span className="mini-mark"><i /></span><b>DACS<span>.</span></b></div><div className="window-tenant"><span className="tenant-mark">N</span><span><b>Рабочее пространство</b><small>демонстрация</small></span><ChevronRight size={13} /></div><small className="window-nav-label">РАБОЧЕЕ ПРОСТРАНСТВО</small><span className="side-active"><i /> Обзор</span><span><i /> Источники данных</span><span><i /> Персональные данные</span><span><i /> Граф зависимостей</span><span><i /> Рекомендации</span><div className="sidebar-source"><small>ИСТОЧНИКИ</small><div><i /> Файловое хранилище</div><div><i /> S3 / MinIO</div></div></aside>
+      <aside className="window-sidebar"><div className="window-brand-mini"><img src="/assets/dacs-logo.png" alt="" /><b>DACS</b></div><small className="window-nav-label">РАБОЧЕЕ ПРОСТРАНСТВО</small>{sidebarItems.map(({ label, icon: Icon, active }) => <span className={active ? 'side-active' : ''} key={label}><Icon size={14} />{label}</span>)}</aside>
       <div className="window-main"><div className="window-heading"><div><small>РАБОЧЕЕ ПРОСТРАНСТВО <span>·</span> ПОСЛЕДНИЕ РЕЗУЛЬТАТЫ</small><h3>Контроль старения данных</h3></div><span className="window-filter">Последние завершённые сборы</span></div>
         <div className="window-metrics"><div><span>Подключения</span><strong>2</strong><small>источники в примере</small></div><div><span>Файлы в последнем сборе</span><strong>{demoSummary.documents}</strong><small>демонстрационный набор</small></div><div><span>Внимание по ПДн</span><strong><i className="metric-dot green" />{demoSummary.personalDataReview}</strong><small>сигнал для проверки</small></div><div><span>Ожидают решения</span><strong>{demoSummary.pendingRecommendations}</strong><small>без автоудаления</small></div></div>
         <div className="window-content-grid"><div className="window-panel scans-panel"><div className="window-panel-heading"><span><b>Последние сборы</b><small>Синтетические данные для демонстрации</small></span><span className="panel-link">Открыть историю <ArrowUpRight size={12} /></span></div><div className="scan-row"><span className="scan-source-icon">▤</span><span className="scan-info"><b>Демонстрационное файловое хранилище</b><small>Завершённый сбор · 3 файла в примере</small></span><span className="scan-status"><i /> Завершён</span><ChevronRight size={15} /></div><div className="scan-row"><span className="scan-source-icon s3-icon">S3</span><span className="scan-info"><b>Демонстрационный S3 / MinIO</b><small>Завершённый сбор · 2 файла в примере</small></span><span className="scan-status"><i /> Завершён</span><ChevronRight size={15} /></div><div className="connected-sources"><span>ПОДКЛЮЧЁННЫЕ ИСТОЧНИКИ</span><span>Файловое хранилище</span><span>S3 / MinIO</span></div></div><div className="window-panel overview-chart-panel"><div className="window-panel-heading"><span><b>Документы в примере</b><small>Демо-сводка · не данные клиента</small></span><FileSearch size={16} /></div><Chart /><div className="chart-note"><i /> Требуют внимания <b>·</b> на основании демонстрационных сигналов</div></div></div>

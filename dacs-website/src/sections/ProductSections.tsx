@@ -12,13 +12,13 @@ export function Heading({ label, title, copy, light = false }: { label: string; 
 
 export function Hero() {
   const flowRef = useRef<HTMLDivElement>(null)
-  const flowVisible = useInView(flowRef, { amount: .35 })
+  const flowVisible = useInView(flowRef, { once: true, amount: .35 })
   return <section className="hero section-shell" id="top">
     <div className="hero-copy">
       <div className="hero-eyebrow"><span className="hero-pulse" /> ИНТЕЛЛЕКТУАЛЬНАЯ АНАЛИТИКА КОРПОРАТИВНЫХ ДАННЫХ</div>
       <div className="hero-intro"><div><h1>Корпоративные данные <em>под контролем.</em></h1></div><div className="hero-summary"><p>DACS исследует корпоративные хранилища, определяет ценность и актуальность документов, выявляет дубликаты и зависимости и помогает принимать обоснованные решения об управлении данными.</p><div className="hero-actions"><a className="button button-dark" href="#agent">Посмотреть демонстрацию <ArrowRight size={17} /></a><a className="button button-quiet" href="#capabilities">Возможности DACS <ArrowDown size={16} /></a></div></div></div>
     </div>
-    <Reveal className="hero-art" delay={.1}><ProductPreview /><div ref={flowRef} className={`hero-data-flow ${flowVisible ? 'flow-visible' : ''}`} aria-label="Схема обработки данных в демонстрации DACS"><div className="flow-track"><svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path d="M104 50 H896" /></svg><i className="flow-particle p1" /><i className="flow-particle p2" /><i className="flow-particle p3" /></div><div className="flow-stages"><span><b>01</b><strong>Файловая система</strong><small>и S3 / MinIO</small></span><span><b>02</b><strong>Сбор</strong><small>документов и метаданных</small></span><span><b>03</b><strong>Анализ</strong><small>доступных сигналов</small></span><span><b>04</b><strong>Результаты</strong><small>основания и рекомендации</small></span></div></div></Reveal>
+    <Reveal className="hero-art" delay={.1}><ProductPreview /><div ref={flowRef} className={`hero-data-flow ${flowVisible ? 'flow-visible' : ''}`} aria-label="Последовательность обработки в DACS"><div className="flow-track"><svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path className="flow-line" d="M104 50 H896" /><path className="flow-progress" d="M104 50 H896" /></svg></div><div className="flow-stages"><span><b>01</b><strong>Файловая система</strong><small>и S3 / MinIO</small></span><span><b>02</b><strong>Сбор</strong><small>документов и метаданных</small></span><span><b>03</b><strong>Анализ</strong><small>доступных сигналов</small></span><span><b>04</b><strong>Результаты</strong><small>основания и рекомендации</small></span></div></div></Reveal>
     <div className="hero-index"><span>01</span><i /> Интерфейс DACS · синтетический демонстрационный сбор</div>
   </section>
 }

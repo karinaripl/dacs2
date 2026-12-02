@@ -6,7 +6,7 @@ import { agentScenarios } from '../data/demo'
 export function AgentLab() {
   const reduceMotion = useReducedMotion()
   const sectionRef = useRef<HTMLElement>(null)
-  const isVisible = useInView(sectionRef, { amount: .2 })
+  const isVisible = useInView(sectionRef, { once: true, amount: .2 })
   const [scenarioIndex, setScenarioIndex] = useState(0)
   const [replayKey, setReplayKey] = useState(0)
   const [sequenceStep, setSequenceStep] = useState(0)
