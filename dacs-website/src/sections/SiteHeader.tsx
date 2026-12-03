@@ -3,7 +3,7 @@ import { ArrowRight, ArrowUpRight, Menu, X } from 'lucide-react'
 import { Brand } from '../components/Brand'
 import { config } from '../config'
 
-const navItems = [['#capabilities', 'Продукт'], ['#product', 'Контекст'], ['#agent', 'AI-агент'], ['#pilot', 'Пилот']]
+const navItems = [['#hero-demo', 'Продукт'], ['#product', 'Контекст'], ['#agent', 'AI-агент'], ['#pilot', 'Пилот']]
 
 export function Header({ onLogin }: { onLogin: () => void }) {
   const [open, setOpen] = useState(false)
