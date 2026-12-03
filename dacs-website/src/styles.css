@@ -399,17 +399,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .evidence-number { color: #6e8a4c; font: 800 9px 'Manrope'; }
 .evidence-demo-tag { margin-left: auto; color: #72836b; font-size: 8px; font-weight: 800; letter-spacing: .55px; text-transform: uppercase; }
 .agent-recommendation { margin-top: 15px; padding: 12px 14px; border-left: 3px solid #8a9e67; background: #f0f4eb; }.agent-recommendation > span { color: #75836a; font-size: 8px; font-weight: 800; letter-spacing: .07em; }.agent-recommendation p { margin: 6px 0 0; color: #596851; font-size: 10px; line-height: 1.55; }.agent-bottom-note { padding: 0 22px 14px; color: #74816d; font-size: 9px; }
-
-.roles-section { padding-block: 128px; }
-.roles-shell { display: grid; grid-template-columns: .85fr 1.15fr; gap: 95px; }
-.roles-footnote { display: flex; align-items: flex-start; gap: 9px; max-width: 350px; margin-top: 28px; color: #61705b; font-size: 12px; line-height: 1.6; }
-.roles-footnote > span { width: 22px; height: 22px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; background: #edf5e1; color: #4f742b; }
-.role-list { border-top: 1px solid var(--line); }
-.role-list article { min-height: 96px; display: grid; grid-template-columns: 34px 1fr 20px; align-items: center; gap: 16px; border-bottom: 1px solid var(--line); }
-.role-list article > span { align-self: start; margin-top: 29px; color: #6d8b48; font: 800 11px 'Manrope'; }
-.role-list h3 { margin: 0; color: #35422f; font: 750 16px 'Manrope'; }
-.role-list p { margin: 5px 0 0; color: #64715e; font-size: 12px; line-height: 1.55; }
-.role-list article > svg { color: #64823d; }
 .security-section { padding-block: 125px; background: #f0f3eb; }
 .security-shell { display: grid; grid-template-columns: 1fr .88fr; align-items: center; gap: 90px; }
 .security-copy > p, .pilot-copy > p { max-width: 540px; margin: 18px 0 27px; color: #5f6c59; font-size: 17px; line-height: 1.7; }
@@ -493,7 +482,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .window-body { grid-template-columns: 214px minmax(0, 1fr); }
   .window-main { padding: 23px 20px; }
   .window-content-grid { grid-template-columns: 1fr .8fr; }
-  .roles-shell, .security-shell, .pilot-shell { gap: 56px; }
+  .security-shell, .pilot-shell { gap: 56px; }
   .feature-story { gap: 38px; }
   .feature-window-body { padding: 22px; }
 }
@@ -529,7 +518,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .agent-heading { align-items: start; }
   .agent-workspace { grid-template-columns: 240px minmax(0, 1fr); }
   .scenario-rail { padding-inline: 10px; }
-  .roles-shell, .security-shell, .pilot-shell { grid-template-columns: 1fr 1fr; gap: 30px; }
+  .security-shell, .pilot-shell { grid-template-columns: 1fr 1fr; gap: 30px; }
   .footer-inner { gap: 30px; }
 }
 @media (max-width: 680px) {
@@ -754,12 +743,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .evidence-list > div { min-height: 26px; gap: 5px; font-size: 6px; }
   .evidence-demo-tag { font-size: 5px; }
   .agent-bottom-note { padding-inline: 8px; font-size: 6px; }
-  .roles-shell, .security-shell, .pilot-shell { grid-template-columns: 1fr; gap: 30px; }
-  .roles-footnote { margin-top: 18px; font-size: 10px; }
-  .role-list article { min-height: 76px; grid-template-columns: 24px 1fr 16px; gap: 9px; }
-  .role-list article > span { margin-top: 23px; font-size: 8px; }
-  .role-list h3 { font-size: 12px; }
-  .role-list p { font-size: 9px; }
+  .security-shell, .pilot-shell { grid-template-columns: 1fr; gap: 30px; }
   .security-copy > p, .pilot-copy > p { font-size: 14px; }
   .security-points b { font-size: 11px; }
   .security-points small { font-size: 9px; }
@@ -974,29 +958,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .tour-rec-detail > summary { cursor: pointer; list-style: none; }
 .tour-rec-detail > summary::-webkit-details-marker { display: none; }
 .tour-rec-detail > p { margin: 0 0 14px 42px; color: #677460; font-size: 11px; line-height: 1.55; }
-.roles-heading { max-width: 810px; margin-bottom: 38px; }
-.roles-footnote { display: inline-flex; align-items: center; gap: 8px; margin-top: 20px; color: #687562; font-size: 13px; }
-.roles-footnote > span { display: grid; place-items: center; width: 22px; height: 22px; border: 1px solid #dce8cb; border-radius: 50%; background: #eff6e4; color: #557a2b; }
-.role-explorer { display: grid; grid-template-columns: minmax(270px, .48fr) minmax(0, 1fr); gap: 34px; align-items: start; }
-.role-selector { display: grid; border-top: 1px solid #dfe5d9; }
-.role-selector button { min-height: 68px; display: grid; grid-template-columns: 32px minmax(0, 1fr) 18px; align-items: center; gap: 11px; padding: 10px 8px; border: 0; border-bottom: 1px solid #dfe5d9; background: transparent; color: #697563; text-align: left; transition: background .2s, color .2s, padding .2s; }
-.role-selector button > span { align-self: start; margin-top: 4px; color: #8a9b78; font: 750 10px 'Manrope'; }
-.role-selector button > b { color: #45533e; font: 650 14px/1.4 'Manrope'; }
-.role-selector button > svg { color: #73836a; }
-.role-selector button:hover, .role-selector button.active { padding-inline: 13px; background: #f0f6e8; color: #344c22; }
-.role-selector button.active > b { color: #304b13; }
-.role-detail { position: relative; display: block; min-width: 0; height: 476px; }
-.role-information { height: 100%; display: flex; flex-direction: column; gap: 22px; overflow-y: auto; overscroll-behavior: contain; }
-.role-need { padding: 2px 0 0; }
-.role-need > small { display: block; margin-bottom: 13px; color: #6e815c; font-size: 10px; font-weight: 750; letter-spacing: .08em; }
-.role-need h3 { max-width: 760px; margin: 0; color: #25301f; font: 800 clamp(32px, 3.6vw, 49px)/1.08 'Manrope'; letter-spacing: -.045em; }
-.role-tasks h4 { margin: 0 0 12px; color: #42513b; font: 700 14px 'Manrope'; }
-.role-tasks ul { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
-.role-tasks li { display: flex; align-items: flex-start; gap: 10px; color: #5e6b58; font-size: 14px; line-height: 1.55; }
-.role-tasks li > svg { flex: 0 0 auto; margin-top: 2px; color: #63883a; }
-.role-value { margin-top: auto; padding: 17px 20px; border-left: 3px solid #8eaa6a; background: #f4f7f0; }
-.role-value > span { color: #718067; font-size: 9px; font-weight: 750; letter-spacing: .08em; }
-.role-value p { margin: 7px 0 0; color: #485542; font-size: 13px; line-height: 1.6; }
 .hero-data-flow { padding: 20px 24px 18px; border: 1px solid #dfe5d9; border-top: 0; border-radius: 0 0 13px 13px; background: linear-gradient(180deg, #fcfdfb, #f8faf5); }
 .flow-track { position: relative; height: 17px; }
 .flow-track svg { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -1071,7 +1032,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .tour-graph-layout { grid-template-columns: minmax(0, 1fr) 205px; }
   .tour-recommendation { grid-template-columns: 24px minmax(130px, 1fr) auto; }
   .tour-recommendation > .tour-outline { grid-column: 2; justify-self: start; }
-  .role-explorer { grid-template-columns: minmax(225px, .42fr) minmax(0, 1fr); gap: 22px; }
 }
 @media (max-width: 900px) {
   .tour-app { min-height: 0; display: block; }
@@ -1138,16 +1098,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .tour-recommendation > .tour-outline { grid-column: 3; grid-row: 1 / span 2; }
   .tour-recommendation > div b { font-size: 10px; }
   .tour-recommendation > div small { font-size: 8px; }
-  .roles-heading { margin-bottom: 26px; }
-  .role-explorer { grid-template-columns: 1fr; gap: 20px; }
-  .role-selector { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .role-selector button { min-height: 58px; grid-template-columns: 23px minmax(0, 1fr) 15px; gap: 7px; padding: 7px; }
-  .role-selector button > b { font-size: 11px; }
-  .role-detail { height: 520px; }
-  .role-need h3 { font-size: clamp(29px, 7.5vw, 38px); }
-  .role-tasks li { font-size: 12px; }
-  .role-value { padding: 14px; }
-  .role-value p { font-size: 12px; }
   .hero-data-flow { padding: 15px 13px; }
   .flow-track { display: none; }
   .flow-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 8px; }
@@ -1181,9 +1131,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .tour-table-foot { align-items: flex-start; flex-direction: column; }
   .tour-inspector { grid-template-columns: 1fr; }
   .tour-legend { grid-template-columns: 1fr; }
-  .role-selector { grid-template-columns: 1fr; }
-  .role-selector button { min-height: 51px; }
-  .role-detail { height: 560px; }
   .flow-stages { gap: 11px 5px; }
   .scan-results { gap: 6px; }
 }
@@ -1337,12 +1284,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .research-thread { min-height: 0; }
 .agent-bottom-note { min-height: 34px; padding-top: 6px; }
 .source-future ul { display: grid; gap: 5px; margin: 0; padding-left: 18px; color: #64715e; font-size: 11px; line-height: 1.45; }
-.role-selector button > b { font-size: 16px; }
-.role-need h3 { font-size: clamp(36px, 4vw, 56px); }
-.role-tasks li { font-size: 16px; }
-.role-value p { font-size: 15px; }
-.role-detail { overflow: hidden; }
-.role-information { min-height: 100%; }
 .score-result { height: 144px; min-height: 144px; grid-template-columns: 104px minmax(0, 1fr); }
 .score-number { min-width: 104px; font-variant-numeric: tabular-nums; }
 .score-result > div:last-child { min-width: 0; }
@@ -1367,7 +1308,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 
 @media (max-width: 1000px) {
   .interview-bar-row { grid-template-columns: minmax(145px, .95fr) minmax(110px, 1.2fr) 48px; font-size: 15px; }
-  .role-need h3 { font-size: clamp(35px, 5vw, 52px); }
 }
 @media (max-width: 900px) {
   .agent-heading { align-items: flex-start; flex-direction: column; gap: 20px; }
@@ -1385,18 +1325,12 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .model-lab { margin-top: 86px; }
   .score-result { height: 152px; min-height: 152px; grid-template-columns: 82px minmax(0, 1fr); }
   .score-number { min-width: 82px; }
-  .role-selector button > b { font-size: 13px; }
-  .role-need h3 { font-size: clamp(34px, 7.5vw, 46px); }
-  .role-tasks li { font-size: 14px; }
-  .role-value p { font-size: 14px; }
   .research-thread { height: 520px; }
   .research-top-status { font-size: 10px; }
 }
 @media (max-width: 430px) {
   .interview-bar-row { grid-template-columns: minmax(100px, 1fr) minmax(56px, .7fr) 40px; gap: 7px; font-size: 12px; }
   .interview-bar-row > b { min-width: 40px; font-size: 13px; }
-  .role-selector button > b { font-size: 13px; }
-  .role-tasks li, .role-value p { font-size: 14px; }
   .research-thread { height: 490px; }
   .research-top-status { font-size: 9px; }
   .transform-control { grid-template-columns: minmax(0, 1fr) auto; }
@@ -1408,7 +1342,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 /* Tighter page rhythm and a full-width application workspace in the hero. */
 :root { --space-section: clamp(24px, 2.2vw, 32px); }
 .section { padding-block: var(--space-section); }
-.problem-section, .feature-section, .agent-section, .roles-section, .security-section, .pilot-section, .evidence-section, .value-industries { padding-block: var(--space-section); }
 .hero { padding-top: clamp(26px, 2.7vw, 40px); padding-bottom: var(--space-section); }
 .hero-copy { margin-bottom: 0; }
 .hero-intro { margin-top: 17px; gap: clamp(28px, 4vw, 64px); }
@@ -1435,19 +1368,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .industry-detail h4 { font-size: clamp(28px, 2.2vw, 32px); }
 .industry-detail p { max-width: 700px; font-size: 18px; line-height: 1.55; }
 .industry-detail small { font-size: 14px; }
-.roles-heading { max-width: 100%; margin-bottom: 28px; }
-.roles-heading .section-heading h2 { font-size: clamp(42px, 4vw, 52px); }
-.roles-heading .section-heading > p { max-width: 900px; font-size: 18px; line-height: 1.55; }
-.role-explorer { grid-template-columns: minmax(340px, .55fr) minmax(0, 1fr); gap: clamp(28px, 4vw, 56px); }
-.role-selector button { min-height: 76px; grid-template-columns: 36px minmax(0, 1fr) 20px; }
-.role-selector button > b { font-size: 18px; line-height: 1.4; }
-.role-selector button > span { font-size: 12px; }
-.role-detail { height: 500px; }
-.role-need h3 { font-size: clamp(32px, 2.7vw, 36px); line-height: 1.12; }
-.role-tasks h4 { font-size: 18px; }
-.role-tasks li { font-size: 18px; line-height: 1.55; }
-.role-value > span { font-size: 14px; }
-.role-value p { font-size: 17px; line-height: 1.55; }
 
 @media (min-width: 1441px) {
   .hero { width: min(1480px, calc(100% - 112px)); }
@@ -1457,9 +1377,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .hero { padding-top: 24px; }
   .hero-intro { gap: 26px; }
   .hero h1 { font-size: clamp(44px, 6vw, 62px); }
-  .role-explorer { grid-template-columns: minmax(260px, .45fr) minmax(0, 1fr); gap: 22px; }
-  .role-selector button > b { font-size: 16px; }
-  .role-tasks li { font-size: 16px; }
   .industry-explorer { grid-template-columns: minmax(230px, .7fr) minmax(0, 1.3fr); gap: 28px; }
   .industry-tabs button { font-size: 16px; }
   .industry-detail p { font-size: 16px; }
@@ -1474,15 +1391,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .tour-app { height: 760px; display: block; }
   .tour-sidebar { height: auto; }
   .tour-main { height: 705px; min-height: 0; }
-  .role-explorer { grid-template-columns: 1fr; gap: 18px; }
-  .roles-heading { margin-bottom: 20px; }
-  .role-selector button { min-height: 60px; grid-template-columns: 28px minmax(0, 1fr) 18px; }
-  .role-selector button > b { font-size: 16px; }
-  .role-detail { height: 480px; }
-  .role-need h3 { font-size: clamp(30px, 7vw, 36px); }
-  .role-tasks h4 { font-size: 16px; }
-  .role-tasks li { font-size: 16px; }
-  .role-value p { font-size: 16px; }
   .industry-explorer { grid-template-columns: 1fr; gap: 20px; }
   .industry-intro h3 { font-size: clamp(34px, 8vw, 44px); }
   .industry-intro > p { font-size: 16px; }
@@ -1496,6 +1404,5 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 @media (max-width: 420px) {
   .tour-main { height: 705px; padding-inline: 11px; }
-  .role-selector button > b { font-size: 15px; }
   .industry-detail { height: 360px; min-height: 360px; }
 }
