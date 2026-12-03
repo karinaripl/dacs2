@@ -131,7 +131,7 @@ public class RecommendationService {
         });
     }
 
-    private List<Detail> build(UUID owner, UUID impl, Snapshot snapshot, Storage storage) {
+    static List<Detail> build(UUID owner, UUID impl, Snapshot snapshot, Storage storage) {
         Map<String, FileData> files = new TreeMap<>();
         snapshot.files().forEach(candidate -> {
             var file = new FileData(candidate);
@@ -152,7 +152,7 @@ public class RecommendationService {
         Map<ReviewGroup, List<FileData>> reviews = new LinkedHashMap<>();
         for (FileData file : files.values()) {
             if (assigned.contains(file.path())) continue;
-            if (file.longInactive() && file.disposableTemporaryFile() && !file.protectedCopy()) {
+            if (file.longInactive() && file.disposableTemporaryFile() && !file.protectedFromDeleteRecommendation()) {
                 queue.add(delete(impl, file, storage));
                 continue;
             }
@@ -248,7 +248,8 @@ public class RecommendationService {
     private static List<Restriction> removalRestrictions(FileData file, Storage storage, Optional<RecordedArchive> archive) {
         var restrictions = new ArrayList<>(commonRestrictions(file, storage));
         if (!file.s3()) restrictions.add(SOURCE_DELETE_UNSUPPORTED);
-        if (file.candidate().constraints().isEmpty() || file.candidate().constraints().orElseThrow().templates().isEmpty()) {
+        if (!file.requiresNormativeReview()
+                && (file.candidate().constraints().isEmpty() || file.candidate().constraints().orElseThrow().templates().isEmpty())) {
             restrictions.add(RETENTION_UNKNOWN);
         }
         file.candidate().constraints().ifPresent(constraints -> {
@@ -301,6 +302,7 @@ public class RecommendationService {
             restrictions.add(RESCAN_REQUIRED);
         }
         if (file.activeRetention()) restrictions.add(RETENTION_ACTIVE);
+        if (file.requiresNormativeReview()) restrictions.add(RETENTION_UNKNOWN);
         return restrictions;
     }
 
@@ -309,15 +311,17 @@ public class RecommendationService {
         var restrictions = removalRestrictions(file, storage, recorded);
         var eligibility = eligibility(restrictions);
         boolean empty = file.emptyTemporaryFile();
+        boolean suggestedPolicy = file.suggestedRetention();
         var object = file.result(Role.REMOVAL_CANDIDATE, empty ? "Нулевой размер подтверждён SHA-256 пустого файла"
                         : "Малый размер, давнее изменение и временное назначение по метаданным",
                 eligibility, restrictions, recorded.map(RecordedArchive::id).orElse(null));
         return card(impl, Type.DELETE, file.path(), empty ? Finding.EMPTY_TEMPORARY_FILE : Finding.SMALL_OLD_TEMPORARY_FILE,
-                file.syntheticAudit() ? Evidence.PRELIMINARY : Evidence.CONFIRMED, "Проверить временный файл перед устранением",
+                file.syntheticAudit() || suggestedPolicy ? Evidence.PRELIMINARY : Evidence.CONFIRMED, "Проверить временный файл перед устранением",
                 (empty ? "Файл пуст и находится во временной папке. "
                         : "У временного файла малый размер и давняя дата изменения. ")
                         + (file.syntheticAudit() ? "По демонстрационному журналу: %d дней без чтений."
-                        : "Журнал подтверждает %d дней без чтений.").formatted(object.usage().inactiveDays()),
+                        : "Журнал подтверждает %d дней без чтений.").formatted(object.usage().inactiveDays())
+                        + (suggestedPolicy ? " Проверьте применимость предложенной нормативной политики. Удаление пока недоступно." : ""),
                 "Уточнить назначение файла и рассмотреть устранение, если проверки допускают это",
                 empty ? Confidence.HIGH : Confidence.MEDIUM, eligibility, List.of(object), List.of());
     }
@@ -389,7 +393,7 @@ public class RecommendationService {
         if (file.candidate().constraints().map(value -> !value.graphComplete()).orElse(true)) {
             restrictions.add(GRAPH_INCOMPLETE);
         }
-        if (file.retentionStatus() == RetentionStatus.UNKNOWN) restrictions.add(RETENTION_UNKNOWN);
+        if (file.retentionStatus() == RetentionStatus.UNKNOWN && !restrictions.contains(RETENTION_UNKNOWN)) restrictions.add(RETENTION_UNKNOWN);
         if (file.candidate().analysis().usage().recentFilesystemAccessHint()) restrictions.add(RECENT_FILESYSTEM_ACCESS_HINT);
         return List.copyOf(restrictions);
     }
@@ -499,7 +503,9 @@ public class RecommendationService {
                 && files.stream().anyMatch(file -> file.restrictions().contains(GRAPH_INCOMPLETE))) {
             checks.add(Check.VERIFY_DEPENDENCIES);
         }
-        if (evidence == Evidence.PRELIMINARY || (type == Type.REMOVE_DUPLICATES || type == Type.REVIEW_SIMILAR_FILES)
+        boolean preliminaryUsage = evidence == Evidence.PRELIMINARY
+                && (type != Type.DELETE || restrictions(files).contains(SYNTHETIC_AUDIT));
+        if (preliminaryUsage || (type == Type.REMOVE_DUPLICATES || type == Type.REVIEW_SIMILAR_FILES)
                 && files.stream().anyMatch(file -> file.agingScore() == null)) checks.add(Check.VERIFY_USAGE);
         return List.copyOf(checks);
     }
@@ -585,7 +591,7 @@ public class RecommendationService {
     private record ReviewGroup(ReviewReason reason, String folder) {}
     private record VolumeTotal(Long bytes, long unknown) {}
 
-    private record Storage(boolean latest, String archiveBucket, String sourceBucket, String sourcePrefix,
+    record Storage(boolean latest, String archiveBucket, String sourceBucket, String sourcePrefix,
                            boolean filesystemArchive,
                            Map<String, Collection<RecordedArchive>> s3Copies, Set<UUID> filesystemCopies, String basis) {
         Optional<RecordedArchive> currentArchive(FileData file) {
@@ -678,6 +684,14 @@ public class RecommendationService {
             return candidate.constraints().map(constraints -> constraints.templates().stream()
                     .anyMatch(match -> match.active() && match.retainUntil() != null)).orElse(false);
         }
+        boolean requiresNormativeReview() {
+            return candidate.constraints().map(constraints -> constraints.templates().stream()
+                    .anyMatch(Match::requiresRetentionReview)).orElse(false);
+        }
+        boolean suggestedRetention() {
+            return candidate.constraints().map(constraints -> constraints.templates().stream()
+                    .anyMatch(Match::suggested)).orElse(false);
+        }
         boolean needsRetentionScan() {
             return candidate.constraints().map(constraints -> constraints.needsScan()).orElse(true);
         }
@@ -688,18 +702,23 @@ public class RecommendationService {
             return candidate.constraints().map(constraints -> {
                 if (knownActiveRetention()) return RetentionStatus.ACTIVE;
                 if (constraints.needsScan()) return RetentionStatus.NEEDS_SCAN;
-                if (activeRetention()) return RetentionStatus.UNKNOWN;
+                if (activeRetention() || requiresNormativeReview()) return RetentionStatus.UNKNOWN;
                 return constraints.templates().isEmpty() ? RetentionStatus.UNKNOWN : RetentionStatus.EXPIRED;
             }).orElse(RetentionStatus.UNKNOWN);
         }
         boolean hasDependency() {
             return candidate.constraints().map(constraints -> !constraints.referencedBy().isEmpty()
-                    || (constraints.protectedByRetentionOrDependency() && !activeRetention() && !constraints.needsScan()))
+                    || (constraints.protectedByRetentionOrDependency() && !activeRetention()
+                    && !requiresNormativeReview() && !constraints.needsScan()))
                     .orElse(false);
         }
         boolean protectedCopy() {
             return activeRetention() || hasDependency()
                     || candidate.constraints().map(value -> value.protectedByRetentionOrDependency()).orElse(false);
+        }
+        boolean protectedFromDeleteRecommendation() {
+            return activeRetention() || !incoming().isEmpty()
+                    || candidate.constraints().map(value -> value.protectedBeyondSuggestions()).orElse(false);
         }
         DependencyAnalysis dependencyAnalysis() {
             var constraints = candidate.constraints();

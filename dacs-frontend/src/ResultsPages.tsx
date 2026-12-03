@@ -13,6 +13,13 @@ import { useConfirm } from './ConfirmDialog'
 import { ApiError, KEYCLOAK_LOGIN_URL, requestJson, requestVoid } from './api'
 import { referenceProofLabel, relationLabel, runUnavailableMessage, uniqueGraphEdges } from './dependencyGraph'
 import type { GraphEdge, RelationKind } from './dependencyGraph'
+import { PolicyDetails, PolicyEventEvidence, retentionLabel } from './retention'
+import { RetentionBatchForm } from './RetentionBatchForm'
+import type { RetentionMatch, RetentionPolicy } from './retention'
+import { PiiCategoryFindings } from './pii'
+import type { PiiFinding } from './pii'
+import { classificationEvidence, classificationLabel, documentCategories } from './documentCategory'
+import type { Category, Classification } from './documentCategory'
 
 export const S3_SOURCE = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a14'
 export const FILE_STORAGE_SOURCE = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a15'
@@ -27,7 +34,7 @@ export type RunStatus = { requestId: string; status: 'QUEUED' | 'RUNNING' | 'COM
 export type RunEntry = RunStatus & { createdAt: string }
 export type Page<T> = { items: T[]; nextOffset: number | null; total?: number | null }
 type Location = { bucket: string; key: string }
-type DocumentTemplate = { id: string; name: string; pathContains: string; nameContains: string; contentContains: string; retentionDays: number | null; retentionYears: number | null }
+type DocumentTemplate = { id: string; name: string; pathContains: string; nameContains: string; contentContains: string; retentionDays: number | null; retentionYears: number | null; category?: Category | null }
 type RelatedDocument = {
   path: string; kind: RelationKind; sharedFragments: number; basis: string; algorithm: string
   similarityPercent: number | null; preferredPath: string | null; preferredReason: string | null; groupSize: number
@@ -56,7 +63,8 @@ type AgingAssessment = {
       intermediateValues: number[]; result: number | null; classification: string; limitations: string[] }[] } | null } | null
 }
 export type DocumentItem = {
-  path: string; templates: { id: string; name: string; retainUntil: string | null; active: boolean }[]
+  classification?: Classification
+  path: string; templates: RetentionMatch[]
   needsScan: boolean; deleteBlocked: boolean; references: string[]; referencedBy: string[]; related: RelatedDocument[]
   facts: FileFacts | null; aging: AgingAssessment | null; preferredPath: string | null; referenceEdges: ReferenceEdge[]
   relatedTotal: number; relatedNextOffset: number | null; relatedComplete: boolean
@@ -237,7 +245,7 @@ export function ResultsPage({ items, implId, runId, onImpl, onRun, onGraph, onTe
   </>
 }
 
-function PiiWorkspace({ runId, onGraph }: { implId: string; runId: string; onGraph: (path: string) => void }) {
+function PiiWorkspace({ implId, runId, onGraph }: { implId: string; runId: string; onGraph: (path: string) => void }) {
   const summary = useQuery<{ total: number; notChecked: number; partiallyScanned: number; byStatus: Record<string, number> }>(collected(runId) + '/pii/summary')
   return <div className="pii-workspace">
     <Status {...summary} />
@@ -246,7 +254,7 @@ function PiiWorkspace({ runId, onGraph }: { implId: string; runId: string; onGra
       <div><span>{t("Проверены частично")}</span><strong>{summary.data.partiallyScanned.toLocaleString(locale())}</strong></div>
       <div><span>{t("Не удалось проверить")}</span><strong>{summary.data.notChecked.toLocaleString(locale())}</strong></div>
     </div>}
-    <PiiFindings runId={runId} onGraph={onGraph} />
+    <PiiFindings implId={implId} runId={runId} onGraph={onGraph} />
   </div>
 }
 
@@ -260,11 +268,12 @@ const policyLabels: Record<string, string> = {
   get DEPENDENCY() { return t("Удаление ограничено связью с защищённым документом") }, get EXPIRED() { return t("Срок по известным правилам истёк") },
   get NEEDS_DETERMINATION() { return t("Применимый срок хранения не установлен") },
 }
-type PiiFile = { path: string; status: string; categories: string[]; scanComplete: boolean | null; retentionStatus: string }
-function PiiFindings({ runId, onGraph }: { runId: string; onGraph: (path: string) => void }) {
+type PiiFile = PiiFinding & { path: string; status: string; retentionStatus: string; retentionRules?: RetentionMatch[] }
+function PiiFindings({ implId, runId, onGraph }: { implId: string; runId: string; onGraph: (path: string) => void }) {
   const pageSize = 10
   const [filter, setFilter] = useState('FINDINGS')
   const [offset, setOffset] = useState(0)
+  const [inspected, setInspected] = useState('')
   const page = useQuery<Page<PiiFile>>(url(collected(runId) + '/pii/files', { status: filter, offset, limit: pageSize }))
   return <section className="panel results-panel">
     <div className="panel-header"><h2>{t("Проверка персональных данных")}</h2></div>
@@ -278,23 +287,70 @@ function PiiFindings({ runId, onGraph }: { runId: string; onGraph: (path: string
     <div className="pii-file-list">{page.data?.items.map(file => <details className="pii-file file-list-row" key={file.path}>
       <summary><File size={18} /><span><strong>{file.path.slice(file.path.lastIndexOf('/') + 1)}</strong><small title={file.path}>{file.path}</small></span><span className="result-badge">{piiFilters[file.status]}</span><ChevronRight size={16} className="file-list-chevron" /></summary><div className="file-list-details">
       <p className="pii-policy">{policyLabels[file.retentionStatus] ?? t("Срок хранения требует проверки")}</p>
-      <p>{file.categories.length > 0 ? file.categories.map(category =>
-        ({ get EMAIL() { return t("Электронная почта") }, get PHONE_RU() { return t("Телефон") }, get PASSPORT_RU() { return t("Паспорт") }, get INN_12() { return t("ИНН") }, get SNILS() { return t("СНИЛС") } }[category] ?? category)).join(', ') : t("Категории персональных данных не обнаружены")}</p>
-      {file.scanComplete === false && ['DETECTED', 'REVIEW_REQUIRED'].includes(file.status) && <span>{t("Проверена часть содержимого")}</span>}
-      <button className="button button-light" onClick={() => onGraph(file.path)}>{t("Открыть связи ")}<ArrowRight size={14} /></button></div>
+      {file.retentionRules?.map(rule => <p key={rule.id}>{rule.name} · {retentionLabel(rule)}</p>)}
+      <PiiCategoryFindings {...file} />
+      <div className="result-actions">
+        <button className="button button-light" onClick={() => setInspected(file.path)}>{t("Подробнее")}</button>
+        <button className="button button-light" onClick={() => onGraph(file.path)}>{t("Открыть связи ")}<ArrowRight size={14} /></button>
+      </div></div>
     </details>)}</div>
     </PagedContent>
+    {inspected && <DocumentInfoDialog implId={implId} runId={runId} path={inspected}
+      onClose={() => setInspected('')} onGraph={onGraph} onRetentionChanged={page.refresh} />}
   </section>
 }
 
 const templatesPath = '/api/documents/templates'
-const emptyTemplate = { id: '', name: '', pathContains: '', nameContains: '', contentContains: '', retentionDays: 365, retentionYears: null }
+const emptyTemplate = { id: '', name: '', pathContains: '', nameContains: '', contentContains: '', retentionDays: 365, retentionYears: null, category: null }
 
-export function TemplatesPage() {
-  return <TemplateEditor />
+type RuleCounts = { suggested: number; confirmed: number; missingYear: number; active: number; expired: number; total: number }
+const noCounts: RuleCounts = { suggested: 0, confirmed: 0, missingYear: 0, active: 0, expired: 0, total: 0 }
+
+export function TemplatesPage({ items, implId, runId, onImpl, onRun, onGraph }: {
+  items: Connection[]; implId: string; runId: string; onImpl: (id: string) => void; onRun: (id: string) => void; onGraph: (path: string) => void
+}) {
+  const catalog = useQuery<RetentionPolicy[]>('/api/documents/retention-catalog')
+  const counts = useQuery<Record<string, RuleCounts>>(implId && runId
+    ? url('/api/documents/' + encodeURIComponent(implId) + '/rule-counts', { run: runId }) : '')
+  const [rule, setRule] = useState<{ mode: string; name: string }>()
+  const ruleResults = useRef<HTMLDivElement>(null)
+  useEffect(() => { setRule(undefined) }, [implId, runId])
+  useEffect(() => { if (rule) ruleResults.current?.scrollIntoView({ block: 'start' }) }, [rule])
+  return <>
+    <section className="panel results-panel"><div className="results-toolbar">
+      <ConnectionPicker items={items} value={implId} onChange={onImpl} />
+      <RunPicker key={implId} implId={implId} value={runId} onChange={onRun} completedOnly latestByDefault />
+    </div>{runId ? <Status {...counts} /> : <p>{t('Выберите завершённый сбор для подсчёта документов.')}</p>}</section>
+    <section className="panel results-panel">
+      <h2>{t('Каталог нормативных политик')}</h2>
+      <p>{t('Выберите политику в подробностях документа.')}</p>
+      <Status {...catalog} />
+      {catalog.data?.map(policy => {
+        const c = counts.data?.[policy.id] ?? noCounts
+        return <details className="file-list-row" key={policy.id}>
+          <summary>{policy.category} · {policy.legalBasis} · {t('Минимум, лет')} {policy.minimumYears}
+            {counts.data && <> · {t('Потенциально подходят')} {c.suggested} · {t('Применимость подтверждена')} {c.confirmed}</>}</summary><PolicyDetails policy={policy} />
+          {counts.data && <div className="file-list-details">
+            {c.total === 0 && <p>{t('В выбранном сборе совпадений с этой политикой нет.')}</p>}
+            <p>{t('Нужен год события')} {c.missingYear} · {t('Действует нормативный минимум')} {c.active} · {t('Минимальный срок истёк')} {c.expired}</p>
+            <div className="result-actions">
+              <button className="button button-light" onClick={() => setRule({ mode: 'rule:' + policy.id + ':suggested', name: policy.category })}>{t('Показать кандидатов')}</button>
+              <button className="button button-light" onClick={() => setRule({ mode: 'rule:' + policy.id + ':confirmed', name: policy.category })}>{t('Показать подтверждённые')}</button>
+            </div>
+          </div>}
+        </details>
+      })}
+    </section>
+    {rule && runId && <div ref={ruleResults}><DocumentBrowser key={implId + runId + rule.mode} implId={implId} runId={runId} onGraph={onGraph}
+      ruleMode={rule.mode} ruleName={rule.name} onRetentionChanged={counts.refresh} /></div>}
+    <TemplateEditor counts={counts.data} onSaved={counts.refresh}
+      onRule={template => setRule({ mode: 'rule:' + template.id, name: template.name })} />
+  </>
 }
 
-function TemplateEditor() {
+function TemplateEditor({ counts, onSaved, onRule }: {
+  counts?: Record<string, RuleCounts>; onSaved: () => void; onRule: (template: DocumentTemplate) => void
+}) {
   const notify = useNotify()
   const confirm = useConfirm()
   const templates = useQuery<DocumentTemplate[]>(templatesPath)
@@ -328,7 +384,7 @@ function TemplateEditor() {
       await requestJson(draft.id ? templatesPath + '/' + draft.id : templatesPath,
         { method: draft.id ? 'PUT' : 'POST', body: JSON.stringify(draft) })
       notify(draft.id ? t("Шаблон обновлён") : t("Шаблон добавлен"))
-      setDraft(null); templates.refresh()
+      setDraft(null); templates.refresh(); onSaved()
     } catch (failure) { setError(failure) }
     finally { setBusy(false) }
   }
@@ -340,7 +396,7 @@ function TemplateEditor() {
       await requestVoid(templatesPath + '/' + template.id, { method: 'DELETE' })
       notify(t("Шаблон удалён"))
       if (draft?.id === template.id) setDraft(null)
-      templates.refresh()
+      templates.refresh(); onSaved()
     } catch (failure) { setError(failure) }
     finally { setBusy(false) }
   }
@@ -357,10 +413,12 @@ function TemplateEditor() {
       <button className="template-name file-list-main" type="button" onClick={() => setDetail(template)}><File size={18} /><span><strong>{template.name}</strong><small>{duration(template.retentionYears, template.retentionDays)} {t(" с последнего изменения")}</small></span></button>
       <div className="file-row-actions"><button className="button button-light" type="button" disabled={busy} onClick={() => { setError(undefined); setDraft(template) }}>{t("Изменить")}</button>
       <button className="button button-light" type="button" disabled={busy} onClick={() => void remove(template)}>{t("Удалить")}</button></div>
+      {counts && <button className="button button-light" type="button" onClick={() => onRule(template)}>{t('Документы')} · {counts[template.id]?.total ?? 0}</button>}
     </div>)}</div>
     {detail && <dialog ref={detailsDialog} className="create-dialog template-details-dialog" aria-labelledby="template-details-title" onCancel={() => setDetail(null)}>
       <div className="dialog-header"><h2 id="template-details-title" tabIndex={-1}>{detail.name}</h2><DialogClose onClose={() => setDetail(null)} /></div>
       <dl className="template-detail-grid"><div><dt>{t("Срок хранения")}</dt><dd>{duration(detail.retentionYears, detail.retentionDays)} {t(" с последнего изменения")}</dd></div>
+        <div><dt>{t('Категория документа')}</dt><dd>{detail.category ? documentCategories[detail.category] : t('Без ограничения')}</dd></div>
         {([['pathContains', t("Путь содержит")], ['nameContains', t("Имя содержит")], ['contentContains', t("Содержимое содержит")]] as const).map(([key, title]) => <div key={key}><dt>{title}</dt><dd>{detail[key] || t("Без ограничения")}</dd></div>)}
       </dl><p className="form-help">{t("Документ должен соответствовать всем заданным условиям. Срок отсчитывается от даты последнего изменения файла.")}</p>
       <div className="dialog-actions"><button className="button button-light" onClick={() => setDetail(null)}>{t("Закрыть")}</button><button className="button button-dark" onClick={() => { setDraft(detail); setDetail(null); setError(undefined) }}>{t("Изменить шаблон")}</button></div>
@@ -380,50 +438,77 @@ function TemplateEditor() {
             setDraft({ ...draft, retentionDays: useYears ? null : 0, retentionYears: useYears ? 0 : null })
           }}><option value="days">{t("Дни")}</option><option value="years">{t("Годы")}</option></Select></label>
         </div>
+        <label className="results-field">{t('Категория документа')}<select value={draft.category ?? ''} onChange={event => setDraft({ ...draft, category: (event.target.value || null) as Category | null })}>
+          <option value="">{t('Без ограничения')}</option>
+          {Object.entries(documentCategories).map(([id, label]) => <option value={id} key={id}>{label}</option>)}
+        </select></label>
         {([['pathContains', t("Фрагмент пути")], ['nameContains', t("Фрагмент имени")], ['contentContains', t("Фрагмент содержимого")]] as const).map(([key, title]) =>
           <label className="results-field" key={key}>{title}<input maxLength={512} value={draft[key]} onChange={event => setDraft({ ...draft, [key]: event.target.value })} /></label>)}
       </div>
       <p className="page-lead">{t("Заполните хотя бы одно условие. Все заполненные условия должны совпасть. После изменения условия по содержимому запустите сбор заново.")}</p>
+      {draft.category && <p className="form-help">{t('Шаблон сопоставляется со всеми документами нужной категории. Для предполагаемой категории срок появится после подтверждения.')}</p>}
       <Status loading={false} error={error} />
       <div className="dialog-actions">
         <button className="button button-light" type="button" disabled={busy} onClick={() => void closeEditor()}>{t("Отмена")}</button>
-        <button className="button button-dark" disabled={busy || ![draft.pathContains, draft.nameContains, draft.contentContains].some(value => value.trim())}>{t("Сохранить шаблон")}</button>
+        <button className="button button-dark" disabled={busy || (!draft.category && ![draft.pathContains, draft.nameContains, draft.contentContains].some(value => value.trim()))}>{t("Сохранить шаблон")}</button>
       </div>
     </form></dialog>}
     {!draft && <Status loading={false} error={error} />}
   </section></>
 }
 
-export function DocumentBrowser({ implId, runId, onGraph }: {
+export function DocumentBrowser({ implId, runId, onGraph, ruleMode, ruleName, onRetentionChanged }: {
   implId: string; runId: string; onGraph?: (path: string) => void
+  ruleMode?: string; ruleName?: string; onRetentionChanged?: () => void
 }) {
   const [search, setSearch] = useState('')
   const [inspected, setInspected] = useState('')
   const [mode, setMode] = useState('all')
   const [offset, setOffset] = useState(0)
-  const data = useQuery<DocumentPage>(url('/api/documents/' + encodeURIComponent(implId), { run: runId || null, search, mode, offset, limit: PAGE_SIZE }))
+  const data = useQuery<DocumentPage>(url('/api/documents/' + encodeURIComponent(implId), { run: runId || null, search, mode: ruleMode ?? mode, offset, limit: PAGE_SIZE }))
+  const [selected, setSelected] = useState<string[]>([])
+  const policyId = ruleMode?.match(/^rule:([^:]+):(?:suggested|confirmed)$/)?.[1]
   return <section className="panel results-panel">
-    <h2>{t("Сопоставление с шаблонами")}</h2>
+    <h2>{ruleName ?? t("Сопоставление с шаблонами")}</h2>
     <div className="results-toolbar">
       <label className="results-field">{t("Поиск по имени или пути")}<input type="search" value={search} onChange={event => { setSearch(event.target.value); setOffset(0) }} /></label>
-      <label className="results-field">{t("Показать")}<Select value={mode} onChange={event => { setMode(event.target.value); setOffset(0) }}>
+      {!ruleMode && <label className="results-field">{t("Показать")}<Select value={mode} onChange={event => { setMode(event.target.value); setOffset(0) }}>
         <option value="matched">{t("Совпадения и ожидающие сбора")}</option><option value="all">{t("Все документы")}</option><option value="active">{t("Действует срок хранения")}</option><option value="expired">{t("Срок хранения истёк")}</option><option value="unclassified">{t("Без шаблона")}</option><option value="blocked">{t("Удаление заблокировано")}</option>
-      </Select></label>
+      </Select></label>}
     </div>
     <Status {...data} empty={data.data?.items.length === 0 ? t("Документы по выбранным условиям не найдены.") : undefined} />
+    {policyId && <RetentionBatchForm implId={implId} runId={runId} policyId={policyId} selected={selected}
+      visiblePaths={data.data?.items.map(item => item.path) ?? []} onSelect={setSelected}
+      onSaved={() => { data.refresh(); onRetentionChanged?.() }} />}
 
 <PagedContent header={data.data && <p className="filtered-count">{t("Найдено:")} {(data.data.total ?? 0).toLocaleString(locale())}</p>} totalPages={data.data?.total != null ? Math.ceil(data.data.total / PAGE_SIZE) : undefined} index={offset / PAGE_SIZE} busy={data.loading} hasNext={data.data?.nextOffset != null}
       onBack={() => setOffset(Math.max(0, offset - PAGE_SIZE))} onNext={() => setOffset(data.data?.nextOffset ?? offset)} onPage={page => setOffset(page * PAGE_SIZE)} >
-    <div className="result-list">{data.data?.items.map(item => <details className="result-row file-list-row" key={item.path}>
+    <div className="result-list">{data.data?.items.map(item => <div key={item.path}>
+      {policyId && <label><input type="checkbox" checked={selected.includes(item.path)}
+        disabled={selected.length >= 100 && !selected.includes(item.path)}
+        onChange={event => {
+          const checked = event.target.checked
+          setSelected(current => checked ? [...current, item.path] : current.filter(path => path !== item.path))
+        }} />{' '}{t('Выбрать документ')} · {item.path.slice(item.path.lastIndexOf('/') + 1)}</label>}
+      <details className="result-row file-list-row">
       <summary><File size={18} /><span><strong>{item.path.slice(item.path.lastIndexOf('/') + 1)}</strong><small>{item.path}</small></span>
         <span className={'result-badge' + (item.deleteBlocked ? ' attention' : '')}>{item.needsScan ? t("Требуется новый сбор") : item.deleteBlocked ? t("Удаление заблокировано") : item.templates.length ? t("Срок хранения истёк") : t("Без шаблона")}</span><ChevronRight size={16} className="file-list-chevron" />
       </summary><div className="file-list-details">
-      {item.templates.map(template => <p key={template.id}>{template.name} · {template.retainUntil ? (t("хранить до ") + (date(template.retainUntil))) : t("дата изменения неизвестна")}</p>)}
+      <p>{classificationLabel(item.classification)}</p>
+      {item.classification?.state === 'CONFIRMED' && <p>{t('Категория подтверждена пользователем')}</p>}
+      {item.classification?.evidence.map(evidence => <p key={evidence.category}>
+        {documentCategories[evidence.category]} · {classificationEvidence(evidence)}
+      </p>)}
+      {item.templates.map(template => <div key={template.id}><p>{template.name} · {retentionLabel(template)}
+        {template.retainUntil && ' · ' + (template.policy ? template.retainUntil.slice(0, 10) : date(template.retainUntil))}
+        {template.calculation && <> · {template.policy?.startEvent} {template.calculation.eventYear} · {t('Начало отсчёта')} {template.calculation.startDate}</>}</p>
+        <PolicyEventEvidence evidence={template.eventEvidence} confirmedYear={template.eventYear} /></div>)}
       <div className="result-actions"><button className="button button-light" onClick={() => setInspected(item.path)}>{t("Подробнее")}</button>
       {onGraph && <button className="button button-light" type="button" onClick={() => onGraph(item.path)}>{t("Открыть связи ")}<ArrowRight size={14} /></button>}</div></div>
-    </details>)}</div>
+    </details></div>)}</div>
     </PagedContent>
-    {inspected && <DocumentInfoDialog implId={implId} runId={runId} path={inspected} onClose={() => setInspected('')} onGraph={onGraph} />}
+    {inspected && <DocumentInfoDialog implId={implId} runId={runId} path={inspected} onClose={() => setInspected('')} onGraph={onGraph}
+      onRetentionChanged={() => { data.refresh(); onRetentionChanged?.() }} />}
   </section>
 }
 
@@ -543,6 +628,8 @@ function ReferenceGraph({ focus, edges, onOpen }: { focus: DocumentItem; edges: 
     </PagedContent>
     {hasUnknown && <small>{t('Связи с неизвестным происхождением обозначены пунктиром и знаком «?».')}</small>}
     <p className="reference-graph-path">{path}</p>
+    {focus.templates.map(rule => <div key={rule.id}><p>{rule.name} · {retentionLabel(rule)}</p>
+      <PolicyEventEvidence evidence={rule.eventEvidence} confirmedYear={rule.eventYear} /></div>)}
     {!count && !related.length && <p className="empty-note">{t('В выбранном сборе прямых ссылок для этого документа не найдено.')}</p>}
     <section className="related-documents">
       <h3>{t('Косвенные связи')}</h3>

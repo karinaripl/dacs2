@@ -40,11 +40,12 @@ public class RecommendationController {
     @GetMapping
     public Mono<Page> page(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID requestId,
                            @RequestParam(required = false) Type type,
+                           @RequestParam(required = false) Finding finding,
                            @RequestParam(defaultValue = "PENDING") Status status,
                            @RequestParam(defaultValue = "SIGNIFICANCE") Sort sort,
                            @RequestParam(defaultValue = "0") long offset,
                            @RequestParam(defaultValue = "25") int limit) {
-        return recommendations.page(UUID.fromString(jwt.getSubject()), requestId, status, type, sort, offset, limit);
+        return recommendations.page(UUID.fromString(jwt.getSubject()), requestId, status, type, sort, offset, limit, finding);
     }
 
     @GetMapping("/{id}")

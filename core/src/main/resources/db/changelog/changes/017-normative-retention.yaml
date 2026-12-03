@@ -1,0 +1,19 @@
+databaseChangeLog:
+  - changeSet:
+      id: 017-normative-retention
+      author: dacs
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE document_retention_confirmations (
+                  owner_id uuid NOT NULL,
+                  implementation_id uuid NOT NULL,
+                  path_key varchar(64) NOT NULL,
+                  sha256 varchar(64) NOT NULL,
+                  policy_id uuid NOT NULL,
+                  event_year integer,
+                  PRIMARY KEY (owner_id, implementation_id, path_key, sha256, policy_id)
+              );
+      rollback:
+        - dropTable:
+            tableName: document_retention_confirmations

@@ -1268,8 +1268,9 @@ function HomePage() {
         <ChatsPage items={data.implementations} initialAttachment={chatAttachment}
           onOpenPii={(selectedImpl, selectedRun) => { updateLocation({ view: 'pii', source: selectedImpl, run: selectedRun, document: '' }, false) }}
           onOpenRecommendations={openRun} /></section>
-        {(active === 'retention' || active === 'search') && <DocumentWorkspace mode={active} items={data.implementations} implId={implId} runId={runId} onImpl={selectImpl} onRun={setRunId} onGraph={openGraph} />}
-        {active === 'templates' && <TemplatesPage />}
+        {(active === 'retention' || active === 'search') && <DocumentWorkspace mode={active} items={data.implementations} implId={implId} runId={runId} onImpl={selectImpl} onRun={setRunId} onGraph={openGraph} onCatalog={() => setActive('templates')} />}
+        {active === 'templates' && <TemplatesPage items={data.implementations} implId={implId} runId={runId}
+          onImpl={selectImpl} onRun={setRunId} onGraph={openGraph} />}
         {active === 'pii' && <ResultsPage items={data.implementations}
           implId={implId} runId={runId} onImpl={selectImpl} onRun={setRunId} onGraph={openGraph} onTemplates={() => setActive('retention')} />}
         {active === 'recommendations' && <RecommendationsPage onDiscuss={discussRun} items={data.implementations}

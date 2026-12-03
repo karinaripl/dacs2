@@ -14,6 +14,8 @@ import com.trustworthyq.core.collection.recommendations.Recommendation.Type;
 public final class ResearchPlanner {
     public static final int MAX_TOOL_CALLS = 8;
     public static final int MAX_DURATION_SECONDS = 900;
+    private static final Pattern STORAGE_ACTION = Pattern.compile("(?iu)(?<!\\p{L})хран(?:ен\\p{L}*|ить(?:ся)?|ится|ятся|ят)(?!\\p{L})");
+    private static final Pattern DOCUMENT_REFERENCE_PRONOUN = Pattern.compile("(?U)\\b(?:этого|этой|этим|этот|эту|него|неё)\\b");
 
     private ResearchPlanner() {}
 
@@ -32,7 +34,24 @@ public final class ResearchPlanner {
                 .anyMatch(value -> containsAny(value, "сбор", "коллекци", "collection", "набора данных"));
         if (!collectionContext) return plan(prompt);
 
+        String context = followsUp(text) && history != null ? history.reversed().stream()
+                .filter(turn -> turn.role() == MessageRole.USER && turn.content() != null
+                        && !followsUp(turn.content().toLowerCase(Locale.ROOT)))
+                .map(MessageResponse::content).findFirst().orElse("") : "";
+        String topic = (text + " " + context).toLowerCase(Locale.ROOT);
+        if (containsAny(topic, "пользовательские шаблон", "настроены шаблон", "мои шаблон", "внутренние правил", "custom templates")) {
+            return plan(Intent.TEMPLATES, prompt, "перечислить пользовательские шаблоны выбранного аккаунта");
+        }
+        if (retentionTopic(topic)) {
+            return plan(Intent.RETENTION, prompt, "получить доказательства сроков для нужных документов",
+                    "различить основания, подтверждение, расчёт и ограничения исполнения");
+        }
+        if (containsAny(topic, "оптимиз", "освободить", "сократить объём", "cleanup")
+                && containsAny(topic, "зависим", "связ", "граф", "dependency")) {
+            return plan(Intent.OPTIMIZATION_WITH_DEPENDENCIES, prompt, "сопоставить рекомендации с явными зависимостями");
+        }
         Intent recommendation = recommendationIntent(prompt);
+        if (recommendation == null && !context.isBlank()) recommendation = recommendationIntent(context);
         if (recommendation == null && history != null && containsAny(text, "а какие", "какие именно", "покажи список",
                 "перечисли их", "покажи их", "полный список", "весь список", "перечисли все")) {
             for (var turn : history.reversed()) {
@@ -49,6 +68,9 @@ public final class ResearchPlanner {
                     "объяснить только запрошенный тип рекомендации и ограничения исполнения");
         }
 
+        if (containsAny(text, "в файловой системе", "без истории", "без журнала") && containsAny(text, "удал", "устран")) {
+            return plan(Intent.DELETE, prompt, "сверить доказательность кандидатов и предварительных карточек");
+        }
         if (containsAny(text, "дубликат", "копи") && documentReferences(prompt).isEmpty()) {
             return plan(Intent.DUPLICATES, "по сбору " + prompt,
                     "получить группы точных и потенциально похожих документов через getDuplicateFindings",
@@ -69,6 +91,52 @@ public final class ResearchPlanner {
                     "разделить подтверждённые факты, неполные источники и неизвестные значения");
         }
         return plan(prompt);
+    }
+
+    static boolean retentionTopic(String text) {
+        return STORAGE_ACTION.matcher(text).find()
+                || containsAny(text, "норматив", "федеральн", "закон", "срок", "политик",
+                "год события", "отсчёт", "отсчет", "retention", "statutory");
+    }
+
+    static boolean followsUp(String text) {
+        return documentReferences(text).isEmpty() && (text.strip().matches("(?:а )?(?:почему|why)[?!. ]*")
+                || containsAny(text, "этот срок", "этого срока", "этот документ", "а какие ещё",
+                "а какие еще", "от какой даты", "когда его", "почему его", "его нельзя", "this period"));
+    }
+
+    static String resolveReference(String prompt, List<MessageResponse> history) {
+        if (prompt == null || !documentReferences(prompt).isEmpty()) return prompt;
+        String text = prompt.toLowerCase(Locale.ROOT);
+        if (needsDocumentForLinks(prompt)) {
+            for (var turn : history.reversed()) {
+                if (turn.role() != MessageRole.AGENT || turn.content() == null) continue;
+                var previous = turn.content().strip();
+                // Only an individually resolved file can ground a deictic graph query.
+                if (previous.startsWith("**Файл:**")) {
+                    var paths = documentReferences(previous.lines().findFirst().orElse(""));
+                    if (paths.size() == 1) return prompt + "\n`" + paths.getFirst() + "`";
+                }
+            }
+        }
+        if (containsAny(text, "кандидат") && containsAny(text, "какие", "покажи", "перечисли")
+                && recommendationIntent(prompt) == null
+                && DacsExplanation.latestUserQuestion(history).stream()
+                .map(previous -> previous.toLowerCase(Locale.ROOT))
+                .anyMatch(DacsExplanation.Fact.DELETE_ALGORITHM::matches)) {
+            return prompt + "\nКандидаты на удаление.";
+        }
+        return prompt;
+    }
+
+    static boolean refersToDocument(String text) {
+        return DOCUMENT_REFERENCE_PRONOUN.matcher(text).find();
+    }
+
+    static boolean needsDocumentForLinks(String prompt) {
+        if (prompt == null || !documentReferences(prompt).isEmpty()) return false;
+        String text = prompt.toLowerCase(Locale.ROOT);
+        return refersToDocument(text) && containsAny(text, "связ", "ссыл", "зависим", "граф");
     }
 
     public static Plan plan(String prompt) {
@@ -283,7 +351,8 @@ public final class ResearchPlanner {
     }
 
     public enum Intent { COLLECTION, COLLECTION_RELATIONSHIPS, DOCUMENT, DOCUMENT_ANALYSIS, DUPLICATES, USAGE_HISTORY,
-        DEPENDENCIES, COMPARISON, RETENTION, DELETE, ARCHIVE, RECOMMENDATION_FILE, SAVINGS, OPTIMIZATION, PII, SCORE_LIMITATIONS }
+        DEPENDENCIES, COMPARISON, RETENTION, TEMPLATES, DELETE, ARCHIVE, RECOMMENDATION_FILE, SAVINGS, OPTIMIZATION,
+        OPTIMIZATION_WITH_DEPENDENCIES, PII, SCORE_LIMITATIONS }
 
     public record Plan(Intent intent, List<String> steps, List<ResearchSkillCatalog.Skill> skills) {
         public Plan {

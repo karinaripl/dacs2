@@ -51,6 +51,24 @@ class PiiDetectorTest {
     }
 
     @Test
+    void ignoresUnlabelledMetricsAndTechnicalIdentifiers() {
+        var result = scan("Паспорт проекта: 1234567890; Серия партии: 2034567890; "
+                + "инв. № 500100732259; SKU: 112-233-445 95; asset_id_500100732259; "
+                + "6.500100732259; 9087654321.25", "txt", 10_000);
+        assertThat(result.status()).isEqualTo(NOT_DETECTED);
+        assertThat(result.categories()).isEmpty();
+    }
+
+    @Test
+    void distinguishesConfirmedCategoriesFromSuspicionInTheSameFile() {
+        var result = scan("Contact: example@example.test; Серия выпуска: 12 34 567890", "txt", 10_000);
+        assertThat(result.status()).isEqualTo(DETECTED);
+        assertThat(result.confirmedCategories()).containsExactly("EMAIL");
+        assertThat(result.reviewCategories()).containsExactly("PASSPORT_RU");
+        assertThat(scan("Паспорт: 1234567890", "txt", 10_000).confirmedCategories()).containsExactly("PASSPORT_RU");
+    }
+
+    @Test
     void scansSafelyExtractedOfficeAndPdfTextWithoutKeepingValues() {
         var detector = new PiiDetector(new PiiProperties(true, 256, 10_000, RULES),
                 "pdf", "application/pdf");

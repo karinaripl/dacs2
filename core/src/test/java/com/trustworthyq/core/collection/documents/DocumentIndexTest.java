@@ -8,6 +8,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -20,6 +21,110 @@ class DocumentIndexTest {
     private static final String REPORT = "s3://docs/reports/report.md";
     private static final String README = "s3://docs/readme.txt";
     private static final UUID RUN = UUID.randomUUID();
+
+    @Test
+    void categoryTemplateMatchesEveryApplicableDocumentAndNeedsConfirmationForDates() {
+        var category = DocumentCategory.CONTRACT;
+        var term = category.ruleId("договор");
+        var evidence = new Evidence(Set.of(), Set.of(term), Set.of(term), true, true, "etag");
+        var first = new Document(CONTRACT, NOW, evidence, "first");
+        var second = new Document(REPORT, NOW, evidence, "second");
+        var ignored = new Document(README, NOW, null, "third");
+        var rule = new Template(UUID.randomUUID(), "Договоры", "", "", "", 10, null, category);
+        var potential = DocumentIndex.build(RUN, List.of(rule), List.of(first, second, ignored), NOW);
+        assertThat(potential.ruleCounts().get(rule.id()).total()).isEqualTo(2);
+        assertThat(potential.page("", "rule:" + rule.id(), 0, 10).items()).hasSize(2)
+                .allSatisfy(item -> {
+                    assertThat(item.classification().state()).isEqualTo(DocumentCategory.State.SUGGESTED);
+                    assertThat(item.templates().getFirst().categoryPending()).isTrue();
+                    assertThat(item.templates().getFirst().retainUntil()).isNull();
+                    assertThat(item.deleteBlocked()).isTrue();
+                });
+        var confirmed = DocumentIndex.build(RUN, List.of(rule), List.of(first, second), NOW, Map.of(),
+                Map.of(new DocumentIndex.CategoryKey(DocumentIndex.pathKey(CONTRACT), "first"), category));
+        var item = confirmed.page(CONTRACT, "document", 0, 1).items().getFirst();
+        assertThat(item.classification().state()).isEqualTo(DocumentCategory.State.CONFIRMED);
+        assertThat(item.templates()).singleElement().satisfies(match -> {
+            assertThat(match.policy()).isNull();
+            assertThat(match.retainUntil()).isEqualTo(NOW.plusSeconds(864_000));
+        });
+        assertThat(confirmed.constraintFacts(REPORT).orElseThrow().templates().getFirst().categoryPending()).isTrue();
+    }
+
+    @Test
+    void passportFilenameDoesNotAssignNormativeRetentionOrPermitDeletion() {
+        String path = "s3://docs/паспорт.pdf";
+        var file = new Document(path, NOW, new Evidence(Set.of(), Set.of(), Set.of(), true, true, "etag"), "hash");
+        var index = DocumentIndex.build(RUN, List.of(), List.of(file), NOW);
+        assertThat(index.constraintFacts(path).orElseThrow().templates()).isEmpty();
+        assertThatThrownBy(() -> index.deletionPaths(path, "etag", false)).isInstanceOf(ResponseStatusException.class);
+    }
+
+    @Test
+    void combinesMetadataAndContentSuggestionsAndConfirmsEachBusinessYearSeparately() {
+        var primary = RetentionCatalog.POLICIES.get(0);
+        var accounting = RetentionCatalog.POLICIES.get(1);
+        String path = "s3://docs/акт_выполненных_работ.pdf";
+        var evidence = new Evidence(Set.of(), Set.of(accounting.id()), Set.of(accounting.id()), true, true, "etag");
+        var file = new Document(path, NOW, evidence, "hash");
+        var suggested = DocumentIndex.build(RUN, List.of(), List.of(file), NOW);
+        assertThat(suggested.constraintFacts(path).orElseThrow().templates())
+                .extracting(DocumentIndex.Match::policyState)
+                .containsExactly(DocumentIndex.PolicyState.SUGGESTED, DocumentIndex.PolicyState.SUGGESTED);
+        assertThat(suggested.constraintFacts(path).orElseThrow().protectedBeyondSuggestions()).isFalse();
+        assertThatThrownBy(() -> suggested.deletionPaths(path, "etag", false)).isInstanceOf(ResponseStatusException.class);
+
+        var firstKey = new DocumentIndex.ConfirmationKey(DocumentIndex.pathKey(path), "hash", primary.id());
+        var secondKey = new DocumentIndex.ConfirmationKey(DocumentIndex.pathKey(path), "hash", accounting.id());
+        var missingYear = DocumentIndex.build(RUN, List.of(), List.of(file), NOW,
+                Map.of(secondKey, new DocumentIndex.Confirmation(secondKey, null)));
+        assertThat(missingYear.constraintFacts(path).orElseThrow().protectedBeyondSuggestions()).isTrue();
+        assertThatThrownBy(() -> missingYear.requireArchivable(path, "etag")).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> missingYear.deletionPaths(path, "etag", false)).isInstanceOf(ResponseStatusException.class);
+
+        var confirmed = DocumentIndex.build(RUN, List.of(), List.of(file), NOW, Map.of(
+                firstKey, new DocumentIndex.Confirmation(firstKey, 2024),
+                secondKey, new DocumentIndex.Confirmation(secondKey, null)));
+        var rules = confirmed.constraintFacts(path).orElseThrow().templates();
+        assertThat(rules.getFirst().policyState()).isEqualTo(DocumentIndex.PolicyState.ACTIVE);
+        assertThat(rules.getFirst().retainUntil()).isEqualTo(Instant.parse("2030-01-01T00:00:00Z"));
+        assertThat(rules.getFirst().calculation()).isEqualTo(
+                new DocumentIndex.RetentionCalculation(2024, "USER_CONFIRMED", "2025-01-01", "2030-01-01", 5));
+        var byCategoryAndYear = confirmed.retentionResearch(null, "Почему акт необходимо хранить до 2030 года?",
+                null, true, false, false, false);
+        assertThat(byCategoryAndYear.selectedPath()).isEqualTo(path);
+        assertThat(byCategoryAndYear.ambiguous()).isFalse();
+        String otherPath = "s3://docs/acceptance.pdf";
+        var other = new Document(otherPath, NOW,
+                new Evidence(Set.of(), Set.of(primary.id()), Set.of(primary.id()), true, true, "etag2"), "other");
+        var otherKey = new DocumentIndex.ConfirmationKey(DocumentIndex.pathKey(otherPath), "other", primary.id());
+        var twoActs = DocumentIndex.build(RUN, List.of(), List.of(file, other), NOW, Map.of(
+                firstKey, new DocumentIndex.Confirmation(firstKey, 2024),
+                otherKey, new DocumentIndex.Confirmation(otherKey, 2024)));
+        assertThat(twoActs.retentionResearch(null, "Почему акт необходимо хранить до 2030 года?",
+                null, true, false, false, false).selectedPath()).isEqualTo(path);
+        assertThat(rules.getLast().policyState()).isEqualTo(DocumentIndex.PolicyState.EVENT_YEAR_REQUIRED);
+        assertThat(rules.getLast().retainUntil()).isNull();
+        assertThat(rules.getLast().calculation()).isNull();
+        assertThat(confirmed.constraintFacts(path).orElseThrow().protectedBeyondSuggestions()).isTrue();
+        assertThatThrownBy(() -> confirmed.deletionPaths(path, "etag", false)).isInstanceOf(ResponseStatusException.class);
+
+        var expired = DocumentIndex.build(RUN, List.of(), List.of(file), NOW, Map.of(
+                firstKey, new DocumentIndex.Confirmation(firstKey, 2020),
+                secondKey, new DocumentIndex.Confirmation(secondKey, 2019)));
+        assertThat(expired.constraintFacts(path).orElseThrow().templates())
+                .allSatisfy(rule -> {
+                    assertThat(rule.policyState()).isEqualTo(DocumentIndex.PolicyState.MINIMUM_EXPIRED);
+                    assertThat(rule.active()).isFalse();
+                });
+        assertThatThrownBy(() -> expired.deletionPaths(path, "etag", false)).isInstanceOf(ResponseStatusException.class);
+        assertThat(expired.constraintFacts(path).orElseThrow().protectedBeyondSuggestions()).isTrue();
+
+        var changed = new Document(path, NOW, evidence, "new-hash");
+        assertThat(DocumentIndex.build(RUN, List.of(), List.of(changed), NOW, Map.of(
+                firstKey, new DocumentIndex.Confirmation(firstKey, 2024))).constraintFacts(path).orElseThrow().templates())
+                .allSatisfy(rule -> assertThat(rule.policyState()).isEqualTo(DocumentIndex.PolicyState.SUGGESTED));
+    }
 
     @Test
     void selectedDocumentUsesExactPathAndDoesNotChooseAnotherFile() {
@@ -42,11 +147,18 @@ class DocumentIndexTest {
 
     @Test
     void cascadeIncludesIncomingReferencesAndRequiresExplicitMode() {
-        var index = DocumentIndex.build(RUN, List.of(), files(), NOW);
+        var expired = new Template(UUID.randomUUID(), "Рабочие файлы", "s3://docs/", "", "", 1);
+        var index = DocumentIndex.build(RUN, List.of(expired), files(), NOW.plusSeconds(172800));
 
         assertThat(index.deletionPaths(CONTRACT, "etag", false)).containsExactly(CONTRACT);
         assertThat(index.deletionPaths(CONTRACT, "etag", true)).containsExactlyInAnyOrder(CONTRACT, REPORT, README);
         assertThatThrownBy(() -> index.deletionPaths(CONTRACT, "changed", true)).isInstanceOf(ResponseStatusException.class);
+
+        var contractOnly = new Template(UUID.randomUUID(), "Договор", "/contracts/", "", "", 1);
+        var incompleteRetention = DocumentIndex.build(RUN, List.of(contractOnly), files(), NOW.plusSeconds(172800));
+        assertThat(incompleteRetention.deletionPaths(CONTRACT, "etag", false)).containsExactly(CONTRACT);
+        assertThatThrownBy(() -> incompleteRetention.deletionPaths(CONTRACT, "etag", true))
+                .isInstanceOf(ResponseStatusException.class);
     }
 
     @Test
@@ -107,7 +219,8 @@ class DocumentIndexTest {
             assertThat(duplicate.groupSize()).isEqualTo(2);
         });
         assertThat(index.blocked()).containsExactly(CONTRACT);
-        assertThat(index.deletionPaths(REPORT, "etag", true)).containsExactly(REPORT);
+        assertThat(index.nodes().get(REPORT).links()).isEmpty();
+        assertThatThrownBy(() -> index.deletionPaths(REPORT, "etag", true)).isInstanceOf(ResponseStatusException.class);
     }
 
     @Test

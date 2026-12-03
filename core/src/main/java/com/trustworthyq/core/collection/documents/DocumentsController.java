@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 public class DocumentsController {
     private final DocumentTemplates templates;
     private final DocumentIndex documents;
+    private final RetentionBatch retentionBatch;
     private final FilesystemArchive filesystemArchive;
     private final org.springframework.r2dbc.core.DatabaseClient database;
     private final tools.jackson.databind.json.JsonMapper json;
@@ -68,6 +69,47 @@ public class DocumentsController {
     @GetMapping("/templates")
     public Flux<Template> templates(@AuthenticationPrincipal Jwt jwt) {
         return templates.list(owner(jwt));
+    }
+
+    @GetMapping("/retention-catalog")
+    public java.util.List<RetentionCatalog.Policy> retentionCatalog() {
+        return RetentionCatalog.POLICIES;
+    }
+
+    @PutMapping("/{impl}/retention-confirmation")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public Mono<Void> confirmRetention(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID impl,
+                                       @RequestBody RetentionConfirmation value) {
+        return documents.confirmPolicy(owner(jwt), impl, value.runId(), value.path(), value.policyId(), value.eventYear());
+    }
+
+    public record RetentionConfirmation(UUID runId, String path, UUID policyId, Integer eventYear) {}
+
+    @PostMapping("/{impl}/retention-batch/preview")
+    public Mono<RetentionBatch.Preview> previewRetentionBatch(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID impl,
+                                                              @RequestBody RetentionBatch.Request value) {
+        return retentionBatch.preview(owner(jwt), impl, value);
+    }
+
+    @PostMapping("/{impl}/retention-batch/confirm")
+    public Mono<java.util.Map<String, Long>> confirmRetentionBatch(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID impl,
+                                                                  @RequestBody RetentionBatch.Request value) {
+        return retentionBatch.confirm(owner(jwt), impl, value).map(updated -> java.util.Map.of("updated", updated));
+    }
+
+    @PutMapping("/{impl}/category")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public Mono<Void> confirmCategory(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID impl,
+                                     @RequestBody CategoryConfirmation value) {
+        return documents.confirmCategory(owner(jwt), impl, value.runId(), value.path(), value.category());
+    }
+
+    public record CategoryConfirmation(UUID runId, String path, DocumentCategory category) {}
+
+    @GetMapping("/{impl}/rule-counts")
+    public Mono<java.util.Map<UUID, DocumentIndex.RuleCounts>> ruleCounts(@AuthenticationPrincipal Jwt jwt,
+            @PathVariable UUID impl, @RequestParam(required = false) UUID run) {
+        return documents.load(owner(jwt), impl, run).map(DocumentIndex.Index::ruleCounts);
     }
 
     @PostMapping("/templates")

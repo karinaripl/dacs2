@@ -1,5 +1,8 @@
 package com.trustworthyq.core.ai.service.impl;
 
+import com.trustworthyq.core.collection.documents.DocumentIndex.Match;
+import com.trustworthyq.core.collection.documents.DocumentIndex.PolicyState;
+import com.trustworthyq.core.collection.documents.RetentionCatalog;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -11,6 +14,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ResearchAnswerVerifierTest {
     private final JsonMapper mapper = JsonMapper.builder().build();
     private final ResearchAnswerVerifier verifier = new ResearchAnswerVerifier(mapper);
+
+    @Test
+    void documentAnalysisReportsMissingBusinessYearAndOfficialBasis() {
+        var ledger = verifier.newLedger();
+        var policy = RetentionCatalog.POLICIES.getFirst();
+        ledger.record("getFileEvidence", Map.of(
+                "metadata", Map.of("path", "s3://docs/act.pdf"),
+                "retentionRules", List.of(new Match(policy.id(), policy.category(), null, false,
+                        policy, PolicyState.EVENT_YEAR_REQUIRED, null)),
+                "retentionRulesComplete", true));
+
+        assertThat(verifier.renderFileAnalysis(ledger.snapshot()))
+                .contains("требуется год события", policy.legalBasis(), policy.sourceUrl())
+                .doesNotContain("срок истёк");
+    }
 
     @Test
     void rendersOnlyTheExactToolValueAndIgnoresModelSuppliedClaimTextOrValue() {

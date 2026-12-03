@@ -1,0 +1,16 @@
+databaseChangeLog:
+  - changeSet:
+      id: 018-document-categories
+      author: dacs
+      changes:
+        - sql:
+            sql: |
+              ALTER TABLE document_templates ADD COLUMN category varchar(24);
+              CREATE TABLE document_categories (
+                  owner_id uuid NOT NULL,
+                  implementation_id uuid NOT NULL,
+                  path_key varchar(64) NOT NULL,
+                  sha256 varchar(64) NOT NULL,
+                  category varchar(24) NOT NULL,
+                  PRIMARY KEY (owner_id, implementation_id, path_key, sha256)
+              );

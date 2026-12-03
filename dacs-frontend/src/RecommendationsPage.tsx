@@ -1,4 +1,6 @@
 import { DialogClose } from './DialogControls'
+import { PolicyEventEvidence, retentionLabel } from './retention'
+import { piiStatusLabel } from './pii'
 import { Select } from './Select'
 import { systemText } from './systemText'
 import { t, locale } from './i18n'
@@ -95,6 +97,7 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
   const currentStatus = useRef(status)
   currentStatus.current = status
   const [type, setType] = useState(restored.type ?? '')
+  const [temporaryOnly, setTemporaryOnly] = useState(false)
   const [sort, setSort] = useState<Sort>(restored.sort === 'SAVINGS' ? 'SAVINGS' : 'SIGNIFICANCE')
   const [offset, setOffset] = useState(Math.max(0, Number(restored.offset) || 0))
   useEffect(() => {
@@ -106,7 +109,8 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
   const [action, setAction] = useState<SavedStatus | null>(null)
   const [mutationError, setMutationError] = useState<unknown>()
   const base = collected(runId) + '/recommendations'
-  const list = useQuery<RecommendationPage>(url(base, { type: type || null, status, sort, offset, limit: PAGE_SIZE }))
+  const list = useQuery<RecommendationPage>(url(base, { type: type || null, status, sort, offset, limit: PAGE_SIZE,
+    finding: temporaryOnly ? 'TEMPORARY_WITHOUT_HISTORY' : null }))
   const jobHistory = useDecisionJobs(base)
   const activeJobs = jobHistory.jobs.filter(job => job.status === 'RUNNING')
   const activeIds = new Set(activeJobs.flatMap(job => job.recommendationIds ?? []))
@@ -307,10 +311,10 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
         </button>)}
       </div>
       <div className="results-toolbar recommendation-filters">
-        <label className="results-field">{t("Тип рекомендации ")}<Select value={type} disabled={listBlocked} onChange={event => { setType(event.target.value); resetView() }}>
+        <label className="results-field">{t("Тип рекомендации ")}<select value={type} disabled={listBlocked} onChange={event => { setType(event.target.value); setTemporaryOnly(false); resetView() }}>
             <option value="">{t("Все типы")}</option>
             {Object.entries(recommendationTypes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </Select>
+          </select>
         </label>
         <label className="results-field">{t("Сортировка ")}<Select value={sort} disabled={listBlocked} onChange={event => { setSort(event.target.value as Sort); resetView() }}>
             <option value="SIGNIFICANCE">{t("По значимости")}</option>
@@ -319,6 +323,9 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
         </label>
         <button className="button button-light" type="button" disabled={listBlocked} onClick={reload}>
           <RefreshCw size={14} /> {t(" Обновить ")}</button>
+        <button className={'button ' + (temporaryOnly ? 'button-dark' : 'button-light')} type="button" aria-pressed={temporaryOnly} disabled={listBlocked}
+          onClick={() => { setTemporaryOnly(!temporaryOnly); setType(''); setBulkScope('selected'); setChecked(new Set()); resetView() }}>
+          {t('Временные файлы без истории')}</button>
       </div>
       {list.data && <p className="filtered-count" role="status">{t("Найдено по фильтру: ")}<strong>{(type ? list.data.summary.byType[type as keyof typeof list.data.summary.byType] ?? 0 : list.data.summary.total).toLocaleString(locale())}</strong> {t(" · на странице: ")}{cards.length}</p>}
       <Status {...list} error={displayError(list.error)} empty={list.data && cards.length === 0
@@ -330,9 +337,9 @@ function RecommendationQueue({ implId, runId, onLatest, onGraph }: {
         <label className="checkbox-label"><input type="checkbox" aria-label={t("Выбрать все рекомендации на странице")} ref={element => { if (element) element.indeterminate = selectableCards.some(card => checked.has(card.id)) && !selectableCards.every(card => checked.has(card.id)) }} disabled={listBlocked} checked={selectableCards.length > 0 && selectableCards.every(card => checked.has(card.id))}
           onChange={event => setChecked(current => { const next = new Set(current); selectableCards.forEach(card => event.target.checked ? next.add(card.id) : next.delete(card.id)); return next })} />{t("Вся страница")}</label>
         <div className="bulk-controls">
-          <label><span className="sr-only">{t("Область решения")}</span><Select aria-label={t("Область решения")} value={bulkScope} disabled={listBlocked} onChange={event => setBulkScope(event.target.value)}><option value="selected">{t("Выбранные (")}{checked.size})</option><option value="all">{t("Все по фильтру")}</option></Select></label>
+          <label><span className="sr-only">{t("Область решения")}</span><Select aria-label={t("Область решения")} value={bulkScope} disabled={listBlocked} onChange={event => setBulkScope(event.target.value)}><option value="selected">{t("Выбранные (")}{checked.size})</option><option value="all" disabled={temporaryOnly}>{t("Все по фильтру")}</option></Select></label>
           <label><span className="sr-only">{t("Решение")}</span><Select aria-label={t("Решение")} value={bulkAction} disabled={listBlocked} onChange={event => setBulkAction(event.target.value as SavedStatus)}><option value="APPROVED">{t("Принять")}</option><option value="REJECTED">{t("Отклонить")}</option><option value="POSTPONED">{t("Отложить на 7 дней")}</option></Select></label>
-          <button className="button button-dark" disabled={listBlocked || bulkSubmitting || (bulkScope === 'all' && preparingJob) || (bulkScope === 'selected' && !availableChecked.length)} onClick={() => void decideMany(bulkAction, bulkScope === 'all')}>{bulkSubmitting ? t("Сохранение…") : t("Применить")}</button>
+          <button className="button button-dark" disabled={listBlocked || bulkSubmitting || (bulkScope === 'all' && (preparingJob || temporaryOnly)) || (bulkScope === 'selected' && !availableChecked.length)} onClick={() => void decideMany(bulkAction, bulkScope === 'all')}>{bulkSubmitting ? t("Сохранение…") : t("Применить")}</button>
         </div>
       </section>}
       <Paging compact totalPages={Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE))} index={offset / PAGE_SIZE} busy={listBlocked} hasNext={list.data?.nextOffset != null} onPage={page => setOffset(page * PAGE_SIZE)} onBack={() => setOffset(Math.max(0, offset - PAGE_SIZE))} onNext={() => { if (list.data?.nextOffset != null) setOffset(list.data.nextOffset) }} />
@@ -584,6 +591,7 @@ function TechnicalObject({ file, physical, onGraph }: {
       {usage.inactiveDays != null && <div><dt>{t("Наблюдаемый период без чтений")}</dt><dd>{formatNumber(usage.inactiveDays)} {t(" дн.")}</dd></div>}
       <div><dt>ROT B</dt><dd>{formatNumber(file.rotScore)}</dd></div>
       <div><dt>{t("Скор старения S")}</dt><dd>{formatScore(file.agingScore)}</dd></div>
+      <div><dt>{t("Персональные данные")}</dt><dd>{piiStatusLabel(file.piiStatus)}</dd></div>
       <div><dt>{t("Политика хранения")}</dt><dd>{retentionLabels[file.retentionStatus]}</dd></div>
       {physical && file.eligibility && <div><dt>{t("Физическое исполнение")}</dt><dd>{eligibilityLabels[file.eligibility]}</dd></div>}
     </dl>
@@ -592,8 +600,8 @@ function TechnicalObject({ file, physical, onGraph }: {
     </ul>}
     {constraints && constraints.templates.length > 0 && <ul className="result-signals" aria-label={t("Шаблоны хранения")}>
       {constraints.templates.map(template => <li key={template.id}>{template.name} ·
-        {template.retainUntil ? t(" хранить до ") + date(template.retainUntil) : t(" дата окончания хранения не определена")}
-        {template.retainUntil && !template.active && t(" (срок истёк)")}</li>)}
+        {retentionLabel(template)}{template.retainUntil && ' · ' + (template.policy ? template.retainUntil.slice(0, 10) : date(template.retainUntil))}
+        <PolicyEventEvidence evidence={template.eventEvidence} confirmedYear={template.eventYear} /></li>)}
     </ul>}
     <p className="recommendation-muted">
       {linksFound ? t("Обнаружены связи.") : coverage === 'SCANNED_CONTENT' ? t("В проверенном содержимом связи не найдены.") : ''}

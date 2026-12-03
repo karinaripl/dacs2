@@ -15,6 +15,8 @@ import java.util.stream.Collectors;
 import static com.trustworthyq.agents.pii.dto.PiiResult.Status.*;
 
 public final class PiiDetector {
+    public static final char CELL_BOUNDARY = '\u001f';
+    public static final char NUMERIC_CELL = '\u001e';
     private static final int CONTEXT = 48;
     private static final Set<String> EXTENSIONS = Set.of("txt", "md", "csv", "tsv", "json", "xml", "html",
             "htm", "yaml", "yml", "log", "rst", "tex");
@@ -24,6 +26,7 @@ public final class PiiDetector {
     private final EnumSet<PiiRule> review = EnumSet.noneOf(PiiRule.class);
     private final Set<PiiRule> rules;
     private final boolean extractedFormat;
+    private final boolean spreadsheet;
     private final StringBuilder window = new StringBuilder();
     private final java.nio.charset.CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder();
     private final ByteBuffer trailing = ByteBuffer.allocate(4);
@@ -40,9 +43,11 @@ public final class PiiDetector {
         String type = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
         if (!EXTRACTED_EXTENSIONS.contains(normalizedExtension)) {
             if (type.startsWith("application/pdf")) normalizedExtension = "pdf";
+            else if (type.contains("spreadsheetml")) normalizedExtension = "xlsx";
             else if (type.contains("officedocument")) normalizedExtension = "docx";
         }
         this.extractedFormat = EXTRACTED_EXTENSIONS.contains(normalizedExtension);
+        this.spreadsheet = normalizedExtension.equals("xlsx") || normalizedExtension.equals("xlsm");
         if (!config.enabled() || rules.isEmpty()) {
             stopped = NOT_SCANNED;
         } else if ((!EXTENSIONS.contains(normalizedExtension) && !extractedFormat && !type.startsWith("text/"))
@@ -95,10 +100,11 @@ public final class PiiDetector {
         extractedTextProvided = true;
         byte[] encoded = text.getBytes(StandardCharsets.UTF_8);
         int accepted = (int) Math.min(encoded.length, config.maxScanBytes());
+        while (accepted > 0 && accepted < encoded.length && (encoded[accepted] & 0xc0) == 0x80) accepted--;
         String acceptedText = new String(encoded, 0, accepted, StandardCharsets.UTF_8);
         window.append(acceptedText);
         bytes = accepted;
-        if (accepted < encoded.length || !complete || acceptedText.isBlank()) stopped = PARTIAL;
+        if (accepted < encoded.length || !complete || (!spreadsheet && acceptedText.isBlank())) stopped = PARTIAL;
         scan(true);
     }
 
@@ -123,8 +129,14 @@ public final class PiiDetector {
                 : stopped == ERROR ? ERROR
                 : !review.isEmpty() ? REVIEW_REQUIRED
                 : complete ? NOT_DETECTED : stopped;
-        return new PiiResult(status, found.stream().map(Enum::name).collect(Collectors.toUnmodifiableSet()),
-                found.stream().map(PiiRule::method).collect(Collectors.toUnmodifiableSet()), complete, "1.0");
+        review.removeAll(confirmed);
+        return new PiiResult(status, names(found),
+                found.stream().map(PiiRule::method).collect(Collectors.toUnmodifiableSet()), complete, "1.1",
+                names(confirmed), names(review));
+    }
+
+    private static Set<String> names(Set<PiiRule> rules) {
+        return rules.stream().map(Enum::name).collect(Collectors.toUnmodifiableSet());
     }
 
     private void decode(byte[] chunk, int size, boolean end) {
@@ -169,12 +181,20 @@ public final class PiiDetector {
             var matcher = rule.pattern().matcher(window)
                     .region(checked, window.length()).useTransparentBounds(true);
             while (matcher.find() && matcher.start() < limit) {
-                if ((stopped == null || matcher.end() < window.length()) && rule.matches(matcher.group())) {
-                    var context = window.subSequence(Math.max(0, matcher.start() - CONTEXT),
-                            Math.min(window.length(), matcher.end() + CONTEXT));
-                    if (rule.requiresReview(context)) {
+                if (stopped == null || matcher.end() < window.length()) {
+                    int start = Math.max(0, matcher.start() - CONTEXT);
+                    for (int offset = matcher.start() - 1; offset >= start; offset--) {
+                        if (window.charAt(offset) == CELL_BOUNDARY) {
+                            start = offset + 1;
+                            break;
+                        }
+                    }
+                    boolean numericCell = start < matcher.start() && window.charAt(start) == NUMERIC_CELL;
+                    var finding = rule.classify(matcher.group(), window.subSequence(start, matcher.start()));
+                    if (numericCell && finding == PiiRule.Finding.CONFIRMED) finding = PiiRule.Finding.REVIEW;
+                    if (finding == PiiRule.Finding.REVIEW) {
                         review.add(rule);
-                    } else {
+                    } else if (finding == PiiRule.Finding.CONFIRMED) {
                         confirmed.add(rule);
                         break;
                     }

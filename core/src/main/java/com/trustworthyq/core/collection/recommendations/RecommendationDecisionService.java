@@ -29,6 +29,10 @@ public class RecommendationDecisionService {
     private final RecommendationBasis basis;
 
     public Mono<Page> page(UUID owner, UUID run, Status status, Type type, Sort sort, long offset, int limit) {
+        return page(owner, run, status, type, sort, offset, limit, null);
+    }
+
+    public Mono<Page> page(UUID owner, UUID run, Status status, Type type, Sort sort, long offset, int limit, Finding finding) {
         return recommendations.queue(owner, run).flatMap(queue -> {
             Mono<Map<UUID, RecommendationDecision>> stored = queue.latest()
                     ? decisions.decisions(owner, queue.implementationId()).collectMap(RecommendationDecision::recommendationId)
@@ -40,7 +44,7 @@ public class RecommendationDecisionService {
                     RecommendationDecision saved = previous.get(card.id());
                     return saved != null && applies(saved, detail, queue, basis.fingerprint(detail), now)
                             ? card.withStatus(saved.status()) : card;
-                }).toList();
+                }).filter(card -> finding == null || card.finding() == finding).toList();
                 var page = RecommendationService.page(run, queue.latest(), cards, status, type, sort, offset, limit);
                 var shown = page.items().stream().map(Recommendation::id).collect(java.util.stream.Collectors.toSet());
                 var previews = queue.entries().stream().filter(entry -> shown.contains(entry.recommendation().id()))

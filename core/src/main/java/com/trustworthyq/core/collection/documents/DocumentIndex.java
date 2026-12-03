@@ -14,6 +14,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.*;
@@ -90,7 +92,83 @@ public class DocumentIndex {
                     var assessment = aging.assess(new ScoringObject(metadata, asOf, newerDuplicate, preferred));
                     return new Document(metadata.path("path").asString(null), instant(metadata.path("modificationTime")),
                             evidence, metadata.path("sha256").asString(null), fileFacts(metadata), assessment, preferred);
-                }).all().collectList().map(files -> build(snapshot, rules, files, Instant.now()))));
+                }).all().collectList().zipWith(confirmations(owner, impl)).zipWith(categories(owner, impl))
+                        .map(result -> build(snapshot, rules, result.getT1().getT1(), Instant.now(),
+                                result.getT1().getT2(), result.getT2()))));
+    }
+
+    record CategoryKey(String pathKey, String hash) {}
+
+    private Mono<Map<CategoryKey, DocumentCategory>> categories(UUID owner, UUID impl) {
+        return database.sql("""
+                SELECT path_key, sha256, category FROM document_categories
+                WHERE owner_id = :owner AND implementation_id = :impl
+                """).bind("owner", owner).bind("impl", impl)
+                .map((row, ignored) -> Map.entry(new CategoryKey(row.get("path_key", String.class),
+                        row.get("sha256", String.class)), DocumentCategory.valueOf(row.get("category", String.class))))
+                .all().collectMap(Map.Entry::getKey, Map.Entry::getValue);
+    }
+
+    Mono<Void> confirmCategory(UUID owner, UUID impl, UUID run, String path, DocumentCategory category) {
+        if (run == null || path == null || category == null) {
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Укажите сбор, документ и категорию."));
+        }
+        return load(owner, impl, run).flatMap(index -> {
+            var node = index.nodes().get(path);
+            if (node == null || node.hash() == null || !node.hash().matches("[0-9a-fA-F]{64}")) {
+                return Mono.error(conflict("Для подтверждения нужен документ с SHA-256 в выбранном сборе."));
+            }
+            return database.sql("""
+                    INSERT INTO document_categories (owner_id, implementation_id, path_key, sha256, category)
+                    VALUES (:owner, :impl, :path, :hash, :category)
+                    ON CONFLICT (owner_id, implementation_id, path_key, sha256)
+                    DO UPDATE SET category = EXCLUDED.category
+                    """).bind("owner", owner).bind("impl", impl).bind("path", pathKey(path))
+                    .bind("hash", node.hash()).bind("category", category.name()).fetch().rowsUpdated().then();
+        });
+    }
+
+    private Mono<Map<ConfirmationKey, Confirmation>> confirmations(UUID owner, UUID impl) {
+        return database.sql("""
+                SELECT path_key, sha256, policy_id, event_year
+                FROM document_retention_confirmations WHERE owner_id = :owner AND implementation_id = :impl
+                """).bind("owner", owner).bind("impl", impl).map((row, ignored) -> new Confirmation(
+                new ConfirmationKey(row.get("path_key", String.class), row.get("sha256", String.class),
+                        row.get("policy_id", UUID.class)), row.get("event_year", Integer.class)))
+                .all().collectMap(Confirmation::key);
+    }
+
+    Mono<Void> confirmPolicy(UUID owner, UUID impl, UUID run, String path, UUID policyId, Integer eventYear) {
+        if (path == null || path.isBlank() || policyId == null || run == null
+                || RetentionCatalog.POLICIES.stream().noneMatch(policy -> policy.id().equals(policyId))
+                || (eventYear != null && (eventYear < 1 || eventYear > java.time.Year.now().getValue()))) {
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Проверьте выбранную политику и год события."));
+        }
+        return load(owner, impl, run).flatMap(index -> {
+            Node node = index.nodes().get(path);
+            if (node == null || node.hash() == null || !node.hash().matches("[0-9a-fA-F]{64}")) {
+                return Mono.error(conflict("Для подтверждения нужен документ с SHA-256 в выбранном сборе."));
+            }
+            var statement = database.sql("""
+                    INSERT INTO document_retention_confirmations
+                        (owner_id, implementation_id, path_key, sha256, policy_id, event_year)
+                    VALUES (:owner, :impl, :path, :hash, :policy, :year)
+                    ON CONFLICT (owner_id, implementation_id, path_key, sha256, policy_id)
+                    DO UPDATE SET event_year = COALESCE(EXCLUDED.event_year, document_retention_confirmations.event_year)
+                    """).bind("owner", owner).bind("impl", impl).bind("path", pathKey(path))
+                    .bind("hash", node.hash()).bind("policy", policyId);
+            return (eventYear == null ? statement.bindNull("year", Integer.class) : statement.bind("year", eventYear))
+                    .fetch().rowsUpdated().then();
+        });
+    }
+
+    static String pathKey(String path) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(path.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException(exception);
+        }
     }
 
     private static Instant instant(tools.jackson.databind.JsonNode node) {
@@ -129,6 +207,16 @@ public class DocumentIndex {
     }
 
     static Index build(UUID snapshot, List<Template> rules, List<Document> files, Instant now) {
+        return build(snapshot, rules, files, now, Map.of());
+    }
+
+    static Index build(UUID snapshot, List<Template> rules, List<Document> files, Instant now,
+                       Map<ConfirmationKey, Confirmation> confirmations) {
+        return build(snapshot, rules, files, now, confirmations, Map.of());
+    }
+
+    static Index build(UUID snapshot, List<Template> rules, List<Document> files, Instant now,
+                       Map<ConfirmationKey, Confirmation> confirmations, Map<CategoryKey, DocumentCategory> categories) {
         Map<String, Document> documents = new LinkedHashMap<>();
         Map<String, List<String>> names = new HashMap<>();
         for (Document file : files) {
@@ -139,14 +227,19 @@ public class DocumentIndex {
         Map<String, Node> nodes = new LinkedHashMap<>();
         Map<String, Set<String>> incoming = new HashMap<>();
         Set<String> protectedPaths = new LinkedHashSet<>();
+        Set<String> pathsProtectedBeyondSuggestions = new LinkedHashSet<>();
         boolean complete = true;
         for (Document file : documents.values()) {
             var evidence = file.evidence();
+            var classification = DocumentCategory.classify(file.path(),
+                    evidence == null || evidence.matchingRules() == null ? Set.of() : evidence.matchingRules(),
+                    categories.isEmpty() ? null : categories.get(new CategoryKey(pathKey(file.path()), file.hash())));
             complete &= evidence != null && evidence.complete() && evidence.text() && evidence.references() != null
                     && evidence.explicitLinks() != null;
             List<Match> matches = new ArrayList<>();
             boolean pending = false;
             for (Template rule : rules) {
+                if (rule.category() != null && rule.category() != classification.category()) continue;
                 if (!contains(file.path(), rule.pathContains()) || !contains(filename(file.path()), rule.nameContains())) {
                     continue;
                 }
@@ -165,9 +258,12 @@ public class DocumentIndex {
                         continue;
                     }
                 }
-                Instant until = rule.retainUntil(file.modified());
-                matches.add(new Match(rule.id(), rule.name(), until, until == null || now.isBefore(until)));
+                Instant until = rule.category() != null && classification.state() == DocumentCategory.State.SUGGESTED
+                        ? null : rule.retainUntil(file.modified());
+                matches.add(new Match(rule.id(), rule.name(), until, until == null || now.isBefore(until),
+                        null, null, null, rule.category() != null && classification.state() == DocumentCategory.State.SUGGESTED));
             }
+            addNormativeMatches(file, matches, confirmations, now);
             Set<String> links = new LinkedHashSet<>();
             Map<String, List<ReferenceProof>> linkEvidence = new LinkedHashMap<>();
             if (evidence != null) {
@@ -189,14 +285,47 @@ public class DocumentIndex {
                     }
                 }
             }
-            if (pending || matches.stream().anyMatch(Match::active)) protectedPaths.add(file.path());
+            if (pending || matches.stream().anyMatch(Match::blocksOperation)) protectedPaths.add(file.path());
+            if (pending || matches.stream().anyMatch(match -> match.blocksOperation() && !match.suggested())) {
+                pathsProtectedBeyondSuggestions.add(file.path());
+            }
             Set<String> fingerprints = evidence == null || evidence.textFingerprints() == null ? Set.of() : evidence.textFingerprints();
             nodes.put(file.path(), new Node(file.path(), matches, pending, links,
                     evidence == null ? null : evidence.eTag(), file.modified(), file.hash(), fingerprints,
-                    linkEvidence, file.facts(), file.aging(), file.preferredPath()));
+                    linkEvidence, file.facts(), file.aging(), file.preferredPath(), classification));
         }
         Set<String> blocked = closure(protectedPaths, incoming);
-        return new Index(snapshot, nodes, incoming, blocked, complete);
+        return new Index(snapshot, nodes, incoming, blocked, complete, closure(pathsProtectedBeyondSuggestions, incoming));
+    }
+
+    private static void addNormativeMatches(Document file, List<Match> matches,
+                                            Map<ConfirmationKey, Confirmation> confirmations, Instant now) {
+        var evidence = file.evidence();
+        var indicators = evidence == null || evidence.matchingRules() == null
+                ? Set.<UUID>of() : evidence.matchingRules();
+        String metadata = filename(file.path()).toLowerCase(Locale.ROOT).replace('ё', 'е')
+                .replace('_', ' ').replace('-', ' ');
+        String key = confirmations.isEmpty() ? null : pathKey(file.path());
+        for (var policy : RetentionCatalog.POLICIES) {
+            var confirmation = key == null ? null : confirmations.get(new ConfirmationKey(key, file.hash(), policy.id()));
+            boolean alternative = switch (policy.indicator()) {
+                case "акт выполненных работ" -> metadata.startsWith("acceptance.")
+                        || (metadata.startsWith("акт ") && (indicators.contains(DocumentCategory.ACT.ruleId("акт приёмки"))
+                        || indicators.contains(DocumentCategory.ACT.ruleId("акт приемки"))));
+                case "учетная политика" -> indicators.contains(DocumentCategory.ACCOUNTING.ruleId("учётная политика"));
+                default -> false;
+            };
+            if (confirmation == null && !indicators.contains(policy.id()) && !metadata.contains(policy.indicator()) && !alternative) continue;
+            Instant until = confirmation == null ? null : policy.retainUntil(confirmation.eventYear());
+            boolean active = until != null && now.isBefore(until);
+            var state = confirmation == null ? PolicyState.SUGGESTED : until == null ? PolicyState.EVENT_YEAR_REQUIRED
+                    : active ? PolicyState.ACTIVE : PolicyState.MINIMUM_EXPIRED;
+            var years = evidence == null || evidence.retentionEventYears() == null
+                    ? Set.<Integer>of() : evidence.retentionEventYears().getOrDefault(policy.eventType(), Set.of());
+            matches.add(new Match(policy.id(), policy.category(), until, active, policy, state,
+                    confirmation == null ? null : confirmation.eventYear(), false,
+                    RetentionEventEvidence.from(policy, years, filename(file.path()))));
+        }
     }
 
     private static boolean contains(String value, String term) {
@@ -299,7 +428,13 @@ public class DocumentIndex {
     }
     record Evidence(Set<String> references, Set<UUID> evaluatedRules, Set<UUID> matchingRules,
                     boolean complete, boolean text, String eTag, Set<String> textFingerprints,
-                    Set<String> explicitLinks, Boolean contentRulesComplete) {
+                    Set<String> explicitLinks, Boolean contentRulesComplete, Map<String, Set<Integer>> retentionEventYears) {
+        Evidence(Set<String> references, Set<UUID> evaluatedRules, Set<UUID> matchingRules,
+                 boolean complete, boolean text, String eTag, Set<String> textFingerprints,
+                 Set<String> explicitLinks, Boolean contentRulesComplete) {
+            this(references, evaluatedRules, matchingRules, complete, text, eTag, textFingerprints, explicitLinks,
+                    contentRulesComplete, null);
+        }
         Evidence(Set<String> references, Set<UUID> evaluatedRules, Set<UUID> matchingRules,
                  boolean complete, boolean text, String eTag, Set<String> textFingerprints,
                  Set<String> explicitLinks) {
@@ -321,8 +456,52 @@ public class DocumentIndex {
     record Node(String path, List<Match> matches, boolean pending, Set<String> links, String eTag,
                 Instant modified, String hash, Set<String> fingerprints,
                 Map<String, List<ReferenceProof>> linkEvidence, FileFacts facts,
-                AgingCalculator.Assessment aging, String preferredPath) {}
-    public record Match(UUID id, String name, Instant retainUntil, boolean active) {}
+                AgingCalculator.Assessment aging, String preferredPath, DocumentCategory.Classification classification) {
+        Node(String path, List<Match> matches, boolean pending, Set<String> links, String eTag,
+             Instant modified, String hash, Set<String> fingerprints, Map<String, List<ReferenceProof>> linkEvidence,
+             FileFacts facts, AgingCalculator.Assessment aging, String preferredPath) {
+            this(path, matches, pending, links, eTag, modified, hash, fingerprints, linkEvidence, facts, aging,
+                    preferredPath, new DocumentCategory.Classification(null, DocumentCategory.State.UNKNOWN, List.of()));
+        }
+    }
+    record ConfirmationKey(String pathKey, String hash, UUID policyId) {}
+    record Confirmation(ConfirmationKey key, Integer eventYear) {}
+    public enum PolicyState { SUGGESTED, EVENT_YEAR_REQUIRED, ACTIVE, MINIMUM_EXPIRED }
+    public record Match(UUID id, String name, Instant retainUntil, boolean active,
+                        RetentionCatalog.Policy policy, PolicyState policyState, Integer eventYear, boolean categoryPending,
+                        RetentionEventEvidence eventEvidence) {
+        public Match(UUID id, String name, Instant retainUntil, boolean active, RetentionCatalog.Policy policy,
+                     PolicyState policyState, Integer eventYear, boolean categoryPending) {
+            this(id, name, retainUntil, active, policy, policyState, eventYear, categoryPending, null);
+        }
+        public Match(UUID id, String name, Instant retainUntil, boolean active) {
+            this(id, name, retainUntil, active, null, null, null, false);
+        }
+        public Match(UUID id, String name, Instant retainUntil, boolean active,
+                     RetentionCatalog.Policy policy, PolicyState policyState, Integer eventYear) {
+            this(id, name, retainUntil, active, policy, policyState, eventYear, false);
+        }
+
+        public boolean requiresRetentionReview() {
+            return policyState != null && policyState != PolicyState.ACTIVE;
+        }
+
+        public boolean suggested() {
+            return policyState == PolicyState.SUGGESTED;
+        }
+
+        public boolean blocksOperation() {
+            return active || requiresRetentionReview();
+        }
+
+        @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+        public RetentionCalculation calculation() {
+            return policy == null || eventYear == null || retainUntil == null ? null
+                    : new RetentionCalculation(eventYear, "USER_CONFIRMED", policy.startDate(eventYear).toString(),
+                    retainUntil.atOffset(java.time.ZoneOffset.UTC).toLocalDate().toString(), policy.minimumYears());
+        }
+    }
+    public record RetentionCalculation(int eventYear, String source, String startDate, String minimumUntil, int minimumYears) {}
     public record Owner(String id, String displayName) {}
     public record AccessGrant(String type, String principal, String permission) {}
     public record AccessStatistics(Long successfulReads, Instant lastReadTime, Instant coverageStart, Instant coverageEnd,
@@ -338,7 +517,7 @@ public class DocumentIndex {
                        Set<String> references, Set<String> referencedBy, List<Related> related,
                        FileFacts facts, AgingCalculator.Assessment aging, String preferredPath,
                        List<ReferenceEdge> referenceEdges, int relatedTotal, Long relatedNextOffset,
-                       boolean relatedComplete) {}
+                       boolean relatedComplete, DocumentCategory.Classification classification) {}
     public record Related(String path, String kind, int sharedFragments, String basis, String algorithm,
                           Double similarityPercent, String preferredPath, String preferredReason, int groupSize) {}
     public record FileRelations(List<ReferenceEdge> directLinks, int directLinkCount, boolean directLinksComplete,
@@ -353,6 +532,10 @@ public class DocumentIndex {
         public Page(UUID runId, List<Item> items, Long nextOffset, boolean complete) { this(runId, items, nextOffset, complete, null); }
     }
     public record Graph(UUID runId, List<Item> items, List<GraphEdge> edges, boolean complete) {}
+    public record RuleCounts(long suggested, long confirmed, long missingYear, long active, long expired, long total) {}
+    public record RetentionDocument(String path, DocumentCategory.Classification classification, List<Match> rules,
+                                    String piiStatus, boolean blocked, boolean needsScan, int incomingReferences) {}
+    public record RetentionResearch(String selectedPath, boolean ambiguous, int total, List<RetentionDocument> documents) {}
     public record GraphEdge(String fromPath, String toPath, String kind, boolean directed,
                             int sharedFragments, String basis, String algorithm,
                             List<ReferenceProof> evidence) {}
@@ -372,10 +555,21 @@ public class DocumentIndex {
                                       boolean textComparisonAvailable, List<String> limitations) {}
 
     public record ConstraintFacts(List<Match> templates, boolean needsScan, boolean protectedByRetentionOrDependency,
-                                  boolean graphComplete, Set<String> references, Set<String> referencedBy) {}
+                                  boolean graphComplete, Set<String> references, Set<String> referencedBy,
+                                  boolean protectedBeyondSuggestions) {
+        public ConstraintFacts(List<Match> templates, boolean needsScan, boolean protectedByRetentionOrDependency,
+                               boolean graphComplete, Set<String> references, Set<String> referencedBy) {
+            this(templates, needsScan, protectedByRetentionOrDependency, graphComplete, references, referencedBy,
+                    protectedByRetentionOrDependency);
+        }
+    }
 
     public record Index(UUID runId, Map<String, Node> nodes, Map<String, Set<String>> incoming,
-                        Set<String> blocked, boolean complete) {
+                        Set<String> blocked, boolean complete, Set<String> protectedBeyondSuggestions) {
+        public Index(UUID runId, Map<String, Node> nodes, Map<String, Set<String>> incoming,
+                     Set<String> blocked, boolean complete) {
+            this(runId, nodes, incoming, blocked, complete, blocked);
+        }
         public Optional<DocumentComparison> compare(String firstPath, String secondPath) {
             Node first = nodes.get(firstPath);
             Node second = nodes.get(secondPath);
@@ -521,7 +715,7 @@ public class DocumentIndex {
                 Set<String> inbound = incoming.getOrDefault(node.path(), Set.of());
                 return new Item(node.path(), List.copyOf(node.matches()), node.pending(), blocked.contains(node.path()),
                         Set.copyOf(node.links()), Set.copyOf(inbound), List.of(), node.facts(), node.aging(),
-                        node.preferredPath(), referenceEdges(node, inbound), 0, null, resultComplete);
+                        node.preferredPath(), referenceEdges(node, inbound), 0, null, resultComplete, node.classification());
             }).toList();
             return new Graph(runId, items, List.copyOf(edges.values()), resultComplete);
         }
@@ -537,7 +731,8 @@ public class DocumentIndex {
         public Optional<ConstraintFacts> constraintFacts(String path) {
             return Optional.ofNullable(nodes.get(path)).map(node -> new ConstraintFacts(
                     List.copyOf(node.matches()), node.pending(), blocked.contains(path), complete,
-                    Set.copyOf(node.links()), Set.copyOf(incoming.getOrDefault(path, Set.of()))));
+                    Set.copyOf(node.links()), Set.copyOf(incoming.getOrDefault(path, Set.of())),
+                    protectedBeyondSuggestions.contains(path)));
         }
 
         public Optional<FileRelations> fileRelations(String path) {
@@ -592,10 +787,16 @@ public class DocumentIndex {
             int limit = Math.clamp(requestedLimit, 1, 100);
             long start = Math.max(0, offset);
             boolean graph = "graph".equals(mode) || "linked".equals(mode) || "document".equals(mode);
+            String[] ruleFilter = mode.startsWith("rule:") ? mode.split(":", 3) : null;
             var matching = nodes.values().stream().filter(node -> "document".equals(mode) ? node.path().equals(search) : contains(node.path(), search))
+                    .filter(node -> ruleFilter == null || node.matches().stream().anyMatch(rule ->
+                            rule.id().toString().equals(ruleFilter[1]) && (ruleFilter.length < 3
+                                    || ("suggested".equals(ruleFilter[2]) ? rule.suggested() : !rule.suggested()))))
                     .filter(node -> !"matched".equals(mode) || node.pending() || !node.matches().isEmpty())
                     .filter(node -> !"active".equals(mode) || node.matches().stream().anyMatch(Match::active))
-                    .filter(node -> !"expired".equals(mode) || !node.pending() && !node.matches().isEmpty() && node.matches().stream().noneMatch(Match::active))
+                    .filter(node -> !"expired".equals(mode) || !node.pending() && node.matches().stream().noneMatch(Match::active)
+                            && node.matches().stream().anyMatch(match -> match.policyState() == null
+                            || match.policyState() == PolicyState.MINIMUM_EXPIRED))
                     .filter(node -> !"unclassified".equals(mode) || !node.pending() && node.matches().isEmpty())
                     .filter(node -> !"blocked".equals(mode) || blocked.contains(node.path()))
                     .filter(node -> !"linked".equals(mode) || !node.links().isEmpty() || incoming.containsKey(node.path()));
@@ -617,9 +818,85 @@ public class DocumentIndex {
                                 node.links(), inbound, relatedResult.items(), graph ? node.facts() : null,
                                 graph ? node.aging() : null, graph ? node.preferredPath() : null,
                                 graph ? referenceEdges(node, inbound) : List.of(), relatedResult.total(), relatedResult.nextOffset(),
-                                relatedResult.complete());
+                                relatedResult.complete(), node.classification());
                     }).toList();
             return new Page(runId, items.stream().limit(limit).toList(), items.size() > limit ? start + limit : null, complete, (long) allMatches.size());
+        }
+
+        public Map<UUID, RuleCounts> ruleCounts() {
+            Map<UUID, long[]> totals = new HashMap<>();
+            for (var node : nodes.values()) for (var match : node.matches()) {
+                var count = totals.computeIfAbsent(match.id(), ignored -> new long[6]);
+                count[5]++;
+                if (match.suggested()) count[0]++;
+                else if (match.policyState() != null) count[1]++;
+                if (match.policyState() == PolicyState.EVENT_YEAR_REQUIRED) count[2]++;
+                if (match.policyState() == PolicyState.ACTIVE) count[3]++;
+                if (match.policyState() == PolicyState.MINIMUM_EXPIRED) count[4]++;
+            }
+            Map<UUID, RuleCounts> result = new HashMap<>();
+            totals.forEach((id, c) -> result.put(id, new RuleCounts(c[0], c[1], c[2], c[3], c[4], c[5])));
+            return result;
+        }
+
+        public RetentionResearch retentionResearch(String exactPath, String question, String excludedDocument, boolean normativeOnly,
+                                                    boolean piiOnly, boolean oldOnly, boolean activeOnly) {
+            var matches = nodes.values().stream().filter(node -> exactPath != null ? node.path().equals(exactPath)
+                    : namesDocument(question, node.path())).toList();
+            if (matches.isEmpty() && exactPath == null) matches = matchDocumentByRetentionYear(question);
+            if (matches.size() > 1) return new RetentionResearch(null, true, matches.size(), List.of());
+            if (matches.size() == 1) {
+                var match = matches.getFirst();
+                return new RetentionResearch(match.path(), false, 1, List.of(retentionDocument(match)));
+            }
+            if (exactPath != null) return new RetentionResearch(exactPath, false, 0, List.of());
+            var selected = nodes.values().stream()
+                    .filter(node -> !namesDocument(excludedDocument, node.path()))
+                    .filter(node -> !oldOnly || node.aging() != null && node.aging().signals().stream()
+                            .anyMatch(signal -> "OLD_MODIFICATION".equals(signal.rule())))
+                    .filter(node -> !piiOnly || node.aging() != null && ("DETECTED".equals(node.aging().piiStatus())
+                            || "REVIEW_REQUIRED".equals(node.aging().piiStatus())))
+                    .filter(node -> piiOnly || node.matches().stream().anyMatch(rule ->
+                            (!normativeOnly || rule.policy() != null)
+                                    && (!activeOnly || rule.active() && rule.retainUntil() != null)))
+                    .sorted(Comparator.comparing((Node node) -> node.matches().stream()
+                            .noneMatch(rule -> rule.active() && rule.retainUntil() != null)).thenComparing(Node::path))
+                    .toList();
+            return new RetentionResearch(null, false, selected.size(), selected.stream().limit(12).map(this::retentionDocument).toList());
+        }
+
+        private List<Node> matchDocumentByRetentionYear(String question) {
+            if (question == null) return List.of();
+            var year = java.util.regex.Pattern.compile("(?iuU)\\bдо\\s+([12][0-9]{3})\\b").matcher(question);
+            if (!year.find()) return List.of();
+            var category = DocumentCategory.classify(question, Set.of(), null).category();
+            if (category == null) return List.of();
+            int minimumYear = Integer.parseInt(year.group(1));
+            var candidates = nodes.values().stream()
+                    .filter(node -> category == node.classification().category())
+                    .filter(node -> node.matches().stream().anyMatch(rule -> rule.policy() != null
+                            && rule.retainUntil() != null
+                            && rule.retainUntil().atOffset(java.time.ZoneOffset.UTC).getYear() == minimumYear))
+                    .toList();
+            if (candidates.size() < 2) return candidates;
+            // When the date and category agree for several files, prefer actual name evidence.
+            var named = candidates.stream().filter(node -> category.sharesNameIndicator(question, filename(node.path()))).toList();
+            return named.isEmpty() ? candidates : named;
+        }
+
+        private RetentionDocument retentionDocument(Node node) {
+            return new RetentionDocument(node.path(), node.classification(), node.matches(),
+                    node.aging() == null ? null : node.aging().piiStatus(), blocked.contains(node.path()), node.pending(),
+                    incoming.getOrDefault(node.path(), Set.of()).size());
+        }
+
+        private static boolean namesDocument(String question, String path) {
+            if (question == null) return false;
+            String name = filename(path);
+            int extension = name.lastIndexOf('.');
+            String stem = extension > 0 ? name.substring(0, extension) : name;
+            return stem.length() >= 5 && java.util.regex.Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])"
+                    + java.util.regex.Pattern.quote(stem) + "(?![\\p{L}\\p{N}])").matcher(question).find();
         }
 
         private List<ReferenceEdge> referenceEdges(Node node, Set<String> inbound) {
@@ -651,7 +928,7 @@ public class DocumentIndex {
         }
 
         private void checkRetention(Node node) {
-            if (node.pending() || node.matches().stream().anyMatch(Match::active)) {
+            if (node.pending() || node.matches().stream().anyMatch(Match::blocksOperation)) {
                 throw conflict("Документ защищён сроком хранения или ожидает проверки по шаблону.");
             }
         }
@@ -662,6 +939,9 @@ public class DocumentIndex {
             Set<String> related = cascade ? closure(List.of(path), incoming) : Set.of(path);
             if (related.stream().anyMatch(blocked::contains)) {
                 throw conflict("Срок хранения блокирует удаление документа или связанных документов.");
+            }
+            if (related.stream().anyMatch(target -> nodes.get(target).matches().isEmpty())) {
+                throw conflict("Уточните применимые сроки хранения документа и связанных документов перед удалением.");
             }
             return related;
         }

@@ -164,9 +164,10 @@ export type RecommendationObject = {
     reportedLastAccess: string | null
   }
   signals: { rule: string; weight: number }[]
+  piiStatus?: string | null
   retentionStatus: keyof typeof retentionLabels
   constraints: {
-    templates: { id: string; name: string; retainUntil: string | null; active: boolean }[]
+    templates: import('./retention').RetentionMatch[]
     protectedByRetentionOrDependency: boolean
     graphComplete: boolean
     references: string[]

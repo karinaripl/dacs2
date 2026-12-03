@@ -17,7 +17,10 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.zip.ZipInputStream;
 
-record DocumentText(String content, Set<String> links, boolean complete) {
+record DocumentText(String content, Set<String> links, boolean complete, String piiContent, boolean piiComplete) {
+    DocumentText(String content, Set<String> links, boolean complete) {
+        this(content, links, complete, content, complete);
+    }
     private static final int MAX_EXPANDED_BYTES = 8 * 1024 * 1024;
     private static final int MAX_TEXT = 2 * 1024 * 1024;
     private static final int MAX_PAGES = 300;
@@ -59,7 +62,7 @@ record DocumentText(String content, Set<String> links, boolean complete) {
         }
     }
 
-    static DocumentText office(byte[] bytes) {
+    static DocumentText office(byte[] bytes, boolean spreadsheet) {
         var factory = XMLInputFactory.newFactory();
         factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
@@ -67,17 +70,21 @@ record DocumentText(String content, Set<String> links, boolean complete) {
         Set<String> links = new LinkedHashSet<>();
         int remaining = MAX_EXPANDED_BYTES;
         boolean officePackage = false;
+        SpreadsheetPiiText pii = new SpreadsheetPiiText();
         try (var zip = new ZipInputStream(new ByteArrayInputStream(bytes))) {
             for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
                 byte[] xml = zip.readNBytes(remaining + 1);
                 remaining -= xml.length;
-                if (remaining < 0) return new DocumentText(text.toString(), links, false);
+                if (remaining < 0) return officeResult(text, links, false, spreadsheet, pii);
                 officePackage |= "[Content_Types].xml".equals(entry.getName());
+                spreadsheet |= entry.getName().startsWith("xl/");
                 if (!(entry.getName().endsWith(".xml") || entry.getName().endsWith(".rels"))) continue;
+                boolean sheetValues = spreadsheet && pii.startEntry(entry.getName());
                 var reader = factory.createXMLStreamReader(new ByteArrayInputStream(xml));
                 try {
                     while (reader.hasNext()) {
                         int event = reader.next();
+                        if (sheetValues) pii.read(reader, event);
                         if (event == XMLStreamConstants.CHARACTERS) {
                             text.append(reader.getText());
                         } else if (event == XMLStreamConstants.START_ELEMENT && "Relationship".equals(reader.getLocalName())) {
@@ -88,16 +95,23 @@ record DocumentText(String content, Set<String> links, boolean complete) {
                             text.append('\n');
                         }
                         if (text.length() > MAX_TEXT || links.size() >= MAX_LINKS) {
-                            return new DocumentText(text.toString(), links, false);
+                            return officeResult(text, links, false, spreadsheet, pii);
                         }
                     }
                 } finally {
                     reader.close();
                 }
             }
-            return new DocumentText(text.toString(), links, officePackage);
+            return officeResult(text, links, officePackage, spreadsheet, pii);
         } catch (IOException | XMLStreamException exception) {
-            return new DocumentText(text.toString(), links, false);
+            return officeResult(text, links, false, spreadsheet, pii);
         }
+    }
+
+    private static DocumentText officeResult(StringBuilder text, Set<String> links, boolean complete,
+                                             boolean spreadsheet, SpreadsheetPiiText pii) {
+        if (!spreadsheet) return new DocumentText(text.toString(), links, complete);
+        var result = pii.finish(MAX_TEXT);
+        return new DocumentText(text.toString(), links, complete, result.text(), complete && result.complete());
     }
 }

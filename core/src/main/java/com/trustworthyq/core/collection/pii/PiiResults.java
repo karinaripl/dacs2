@@ -80,7 +80,9 @@ public class PiiResults {
                             strings(pii.path("detectors")), pii.path("scan_complete").isBoolean()
                             ? pii.path("scan_complete").asBoolean() : null,
                             pii.path("scanner_version").isString() ? pii.path("scanner_version").asString() : null,
-                            "NEEDS_DETERMINATION", graph(impl, path)));
+                            "NEEDS_DETERMINATION", graph(impl, path), List.of(),
+                            pii.path("confirmed_categories").isArray() ? strings(pii.path("confirmed_categories")) : null,
+                            pii.path("review_categories").isArray() ? strings(pii.path("review_categories")) : null));
                 }).all())
                 .collectList().flatMap(items -> {
                     if (items.isEmpty()) return Mono.just(new Page(List.of(), null, 0L));
@@ -135,16 +137,28 @@ public class PiiResults {
     private record LocatedFile(UUID implementation, Long total, File file) {}
 
     public record File(String name, String path, String status, List<String> categories, List<String> detectors,
-                       Boolean scanComplete, String scannerVersion, String retentionStatus, GraphLocation graph) {
+                       Boolean scanComplete, String scannerVersion, String retentionStatus, GraphLocation graph,
+                       List<DocumentIndex.Match> retentionRules, List<String> confirmedCategories,
+                       List<String> reviewCategories) {
+        public File(String name, String path, String status, List<String> categories, List<String> detectors,
+                    Boolean scanComplete, String scannerVersion, String retentionStatus, GraphLocation graph) {
+            this(name, path, status, categories, detectors, scanComplete, scannerVersion, retentionStatus, graph,
+                    List.of(), null, null);
+        }
+
         File withPolicy(DocumentIndex.Index index) {
-            String policy = index.constraintFacts(path).map(facts -> {
-                if (facts.templates().stream().anyMatch(DocumentIndex.Match::active)) return "ACTIVE";
+            var constraints = index.constraintFacts(path);
+            String policy = constraints.map(facts -> {
+                if (facts.templates().stream().anyMatch(match -> match.active() && match.retainUntil() != null)) return "ACTIVE";
                 if (facts.needsScan()) return "RESCAN_REQUIRED";
+                if (facts.templates().stream().anyMatch(match -> match.requiresRetentionReview() || match.active())) return "NEEDS_DETERMINATION";
                 if (facts.protectedByRetentionOrDependency()) return "DEPENDENCY";
                 if (!facts.templates().isEmpty()) return "EXPIRED";
                 return "NEEDS_DETERMINATION";
             }).orElse("NEEDS_DETERMINATION");
-            return new File(name, path, status, categories, detectors, scanComplete, scannerVersion, policy, graph);
+            return new File(name, path, status, categories, detectors, scanComplete, scannerVersion, policy, graph,
+                    constraints.map(DocumentIndex.ConstraintFacts::templates).orElseGet(List::of),
+                    confirmedCategories, reviewCategories);
         }
     }
 

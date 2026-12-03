@@ -7,20 +7,24 @@ public enum PiiRule {
     PHONE_RU("(?:\\+7|8)[ -]?\\(?[3489]\\d{2}\\)?[ -]?\\d{3}[ -]?\\d{2}[ -]?\\d{2}", "regex"),
     SNILS("\\d{3}[ -]?\\d{3}[ -]?\\d{3}[ -]?\\d{2}", "checksum"),
     INN_12("\\d{12}", "checksum"),
-    PASSPORT_RU("\\d{2} ?\\d{2}[ -]?\\d{6}", "context");
+    PASSPORT_RU("(?:\\d{2}[ \\u00a0]\\d{2}[ \\u00a0-]\\d{6}|\\d{4}[ \\u00a0-]\\d{6}|\\d{10})", "context");
 
-    private static final Pattern PASSPORT_CONTEXT =
-            Pattern.compile("(?iu)(?:паспорт|passport|серия|выдан)");
+    private static final Pattern PASSPORT_LABEL = Pattern.compile(
+            "(?iu)(?<!\\p{L})(?:паспорт(?: гражданина рф| рф)?|passport)(?:[\\s:№#-]+(?:серия и номер|серия|номер|number))?[\\s:№#-]*$");
+    private static final Pattern TECHNICAL_LABEL = Pattern.compile(
+            "(?iu)(?<!\\p{L})(?:инвентарн\\p{L}*\\s+(?:номер|код)|инв\\.|артикул|технический\\s+(?:идентификатор|номер)|asset\\s+id|inventory\\s+number|sku)[\\s:№#=-]*$");
 
     private final Pattern pattern;
     private final String method;
 
     PiiRule(String expression, String method) {
-        String boundary = name().equals("EMAIL") ? "[\\p{L}\\p{N}_.%+@-]" : "[\\p{L}\\p{N}]";
+        String boundary = name().equals("EMAIL") ? "[\\p{L}\\p{N}_.%+@-]" : "[\\p{L}\\p{N}_]";
         String end = name().equals("EMAIL")
                 ? "(?![\\p{L}\\p{N}_%+@-]|\\.(?=[\\p{L}\\p{N}_.%+@-]))"
                 : "(?!" + boundary + ")";
-        this.pattern = Pattern.compile("(?<!" + boundary + ")(?:" + expression + ")" + end);
+        String numericPrefix = name().equals("EMAIL") ? "" : "(?<!\\d[.,])";
+        String numericSuffix = name().equals("EMAIL") ? "" : "(?![.,]\\d)";
+        this.pattern = Pattern.compile(numericPrefix + "(?<!" + boundary + ")(?:" + expression + ")" + end + numericSuffix);
         this.method = method;
     }
 
@@ -43,9 +47,13 @@ public enum PiiRule {
         };
     }
 
-    public boolean requiresReview(CharSequence context) {
-        return this == PASSPORT_RU && !PASSPORT_CONTEXT.matcher(context).find();
+    public Finding classify(String value, CharSequence before) {
+        if (!matches(value) || (this != EMAIL && TECHNICAL_LABEL.matcher(before).find())) return Finding.NONE;
+        if (this != PASSPORT_RU || PASSPORT_LABEL.matcher(before).find()) return Finding.CONFIRMED;
+        return value.length() > 10 ? Finding.REVIEW : Finding.NONE;
     }
+
+    public enum Finding { NONE, REVIEW, CONFIRMED }
 
     private static boolean validDomain(String domain) {
         for (String label : domain.split("\\.")) {

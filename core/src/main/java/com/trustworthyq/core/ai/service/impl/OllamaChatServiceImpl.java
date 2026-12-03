@@ -5,6 +5,8 @@ import com.trustworthyq.core.chat.dto.MessageResponse;
 import com.trustworthyq.core.chat.enums.MessageRole;
 import com.trustworthyq.core.collection.scoring.AgingCalculator.ResponseState;
 import com.trustworthyq.core.collection.scoring.AgingCalculator.Signal;
+import com.trustworthyq.core.collection.scoring.AgingRules;
+import com.trustworthyq.core.collection.documents.RetentionCatalog;
 import com.trustworthyq.core.collection.recommendations.Recommendation;
 import com.trustworthyq.core.collection.recommendations.Recommendation.Sort;
 import com.trustworthyq.core.collection.recommendations.Recommendation.Type;
@@ -21,6 +23,7 @@ import org.springframework.ai.ollama.api.OllamaChatOptions;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,6 +52,8 @@ public class OllamaChatServiceImpl implements OllamaChatService {
             Не раскрывай содержимое документов, секреты, ключи доступа и сведения других владельцев или других сборов.
             Используй только результаты инструментов, относящиеся к текущему прикреплённому сбору. Не пытайся получать данные вне его области.
             Разделяй подтверждённые факты, предположения и неизвестные значения. Не выдавай предположение за результат анализа.
+            Категории ПДн описывают обнаруженные данные. Применимость политики хранения подтверждай по назначению документа, а срок — по году указанного бизнес-события. При неизвестном сроке указывай, что требуется проверка перед удалением.
+            Для результатов ПДн используй подтверждённые категории и категории на проверку раздельно. Общий список категорий может содержать подозрения. Неполная проверка не подтверждает отсутствие ПДн.
             Качество аудита SYNTHETIC означает демонстрационный сценарий. Его события и оценки не подтверждают реальную эксплуатацию и не разрешают операции над файлами.
             REFERENCE_SOURCE_UNKNOWN обозначает разрешённую связь старого сбора с неизвестным происхождением. Не называй её подтверждённой ссылкой.
             Перед ответом сверяй каждое число, имя, путь, статус и причину с результатом инструмента; если подтверждения нет, пометь это как неизвестное или не сообщай.
@@ -104,19 +109,29 @@ public class OllamaChatServiceImpl implements OllamaChatService {
     private final RecommendationDecisionService recommendations;
     private final PiiResults piiResults;
     private final ResearchAnswerVerifier answerVerifier;
+    private final AgingRules agingRules;
     private final int contextTokens;
     private final int outputTokens;
 
+    OllamaChatServiceImpl(ChatClient.Builder builder, CollectionService collections,
+                         RecommendationDecisionService recommendations, PiiResults piiResults,
+                         ResearchAnswerVerifier answerVerifier, int contextTokens, int outputTokens) {
+        this(builder, collections, recommendations, piiResults, answerVerifier, null, contextTokens, outputTokens);
+    }
+
+    @Autowired
     public OllamaChatServiceImpl(ChatClient.Builder builder, CollectionService collections,
                                  RecommendationDecisionService recommendations,
                                  PiiResults piiResults,
                                  ResearchAnswerVerifier answerVerifier,
+                                 AgingRules agingRules,
                                  @Value("${app.chat.context-tokens:8192}") int contextTokens,
                                  @Value("${app.chat.output-tokens:1024}") int outputTokens) {
         this.collections = collections;
         this.recommendations = recommendations;
         this.piiResults = piiResults;
         this.answerVerifier = answerVerifier;
+        this.agingRules = agingRules;
         this.chatClient = builder.build();
         this.contextTokens = contextTokens;
         this.outputTokens = outputTokens;
@@ -135,6 +150,22 @@ public class OllamaChatServiceImpl implements OllamaChatService {
     }
 
     public Flux<String> stream(List<MessageResponse> history, String prompt, UUID ownerId, UUID requestId) {
+        var question = DacsExplanation.assess(prompt, history);
+        if (question.purpose() == DacsExplanation.Purpose.CATALOG) return Flux.just(renderCatalog());
+        if (question.purpose() == DacsExplanation.Purpose.POLICY_MATCHES) {
+            if (requestId == null) return Flux.just("Выберите завершённый сбор, чтобы проверить документы по нормативному каталогу.");
+            return structuredSummary(ResearchPlanner.Intent.RETENTION, prompt + "\nНормативные политики", List.of(), ownerId, requestId)
+                    .timeout(Duration.ofMinutes(1)).flux();
+        }
+        if (question.explanatory()) return explain(question).flux();
+        String resolved = ResearchPlanner.resolveReference(prompt, history);
+        if (ResearchPlanner.needsDocumentForLinks(resolved)) {
+            return Flux.just("Уточните название или путь документа, чтобы я проверил его связи в выбранном сборе.");
+        }
+        return research(history, resolved, ownerId, requestId);
+    }
+
+    private Flux<String> research(List<MessageResponse> history, String prompt, UUID ownerId, UUID requestId) {
         List<Message> messages = history.stream()
                 .<Message>map(message -> message.role() == MessageRole.AGENT
                         ? new AssistantMessage(message.content()) : new UserMessage(message.content()))
@@ -194,26 +225,8 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                                 })
                                 .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                                 .timeout(Duration.ofSeconds(15))
-                                .flatMap(evidence -> {
-                                    String fallback = answerVerifier.renderDependencyAnalysis(evidence, ResearchPlanner.answerFocus(prompt));
-                                    String modelPrompt = answerVerifier.dependencyAnalysisPrompt(prompt, evidence);
-                                    var llmCalls = new java.util.concurrent.atomic.AtomicInteger();
-                                    return Mono.fromCallable(() -> {
-                                                llmCalls.incrementAndGet();
-                                                return chatClient.prompt()
-                                                        .system("Кратко объясни связи документа по переданной сводке. Различай явные ссылки и связи неизвестного происхождения. Укажи направление и ограничения полноты. Ответь по-русски, опираясь на полученные факты.")
-                                                        .options(options().numPredict(96)).user(modelPrompt).call().content();
-                                            })
-                                            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-                                            .timeout(Duration.ofSeconds(30))
-                                            // Free-form model prose cannot be safely grounded claim by claim yet;
-                                            // retain the LLM attempt for the workflow but render only verified evidence.
-                                            .map(draft -> fallback)
-                                            .onErrorReturn(fallback)
-                                            .doOnNext(answer -> log.info(
-                                                    "Dependency analysis requestId={} llmCalls={} fallback={}",
-                                                    requestId, llmCalls.get(), answer.equals(fallback)));
-                                })
+                                .map(evidence -> answerVerifier.renderDependencyAnalysis(evidence, ResearchPlanner.answerFocus(prompt)))
+                                .onErrorResume(CollectionService.DocumentLookupException.class, error -> Mono.just(error.getReason()))
                                 .onErrorResume(error -> {
                                     String fallback = answerVerifier.renderDependencyAnalysis(dependencyLedger.snapshot(), ResearchPlanner.answerFocus(prompt));
                                     log.info("Dependency analysis requestId={} llmCalls=0 fallback=true evidenceError={}",
@@ -335,10 +348,104 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                         error -> new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Ollama request failed", error));
     }
 
+    private Mono<String> explain(DacsExplanation.Question question) {
+        return Mono.fromCallable(() -> chatClient.prompt().system("""
+                        Определи смысл вопроса о DACS, учитывая предыдущий вопрос только для уточнения.
+                        Текущий предмет вопроса важнее прошлой темы. Выбирай по цели вопроса, даже если темы используют одинаковые слова.
+                        Выбери одну наиболее точную тему. Несколько кодов нужны только для отдельных вопросов в одной реплике.
+                        Соблюдай указанный максимум. Верни только коды через пробел или NONE.
+                        MINIMUM — что означает окончание нормативного минимума и разрешает ли оно удаление.
+                        AGING — формула и пороги старения, U, B, S.
+                        TIMESTAMPS — отличие изменения, доступа и подтверждённого использования.
+                        DUPLICATES — причины разных рекомендаций и решений для одинаковых копий.
+                        ARCHIVE — отличие архивной копии и удаления оригинала.
+                        TEMPLATE_CHANGE — последствия редактирования условий и сроков шаблона.
+                        UNKNOWN_TERM — причины неизвестного срока, отсутствующий год события.
+                        LINKS — происхождение и доказательность связей между документами.
+                        FILESYSTEM — покрытие, история и возможности файлового источника.
+                        DELETE_ALGORITHM — отбор кандидатов на удаление, пороги, различия S3 и ФС, предварительная проверка.
+                        SAVINGS — расчёт потенциальной и исполнимой экономии.
+                        CAPABILITIES — возможности чат-ассистента.
+                        UNAVAILABLE — сведения, недоступные чат-ассистенту.
+                        """).options(options().numPredict(64).temperature(0.0))
+                        .user(question.selectionPrompt()).call().content())
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .timeout(Duration.ofSeconds(25))
+                .map(output -> {
+                    var facts = question.select(output);
+                    log.info("Chat system explanation matchedTopics={}", facts);
+                    return facts;
+                })
+                .onErrorResume(error -> {
+                    log.info("Chat system explanation used fallback: {}", error.getClass().getSimpleName());
+                    return Mono.just(question.fallback());
+                })
+                .defaultIfEmpty(question.fallback())
+                .map(facts -> facts.isEmpty()
+                        ? "Уточните, какой принцип DACS вас интересует: оценка старения, сроки хранения, зависимости, архивирование или допуск к удалению?"
+                        : facts.stream().map(fact -> fact.explain(agingRules))
+                                .collect(java.util.stream.Collectors.joining("\n\n")));
+    }
+
+    static String renderCatalog() {
+        var result = new StringBuilder("**Нормативный каталог DACS**\n\nПолитик в системе: ")
+                .append(RetentionCatalog.POLICIES.size()).append(".\n");
+        for (var policy : RetentionCatalog.POLICIES) {
+            result.append("\n- **").append(policy.category()).append("** — ")
+                    .append(policy.legalBasis()).append(". Минимум: ").append(policy.minimumYears())
+                    .append(" календарных лет. Событие: ").append(policy.startEvent())
+                    .append(". Начало отсчёта — 1 января следующего года. ").append(policy.applicability())
+                    .append(" [Источник](").append(policy.sourceUrl()).append(").");
+        }
+        return result.toString();
+    }
+
     private Mono<String> structuredSummary(ResearchPlanner.Intent intent, String prompt, List<MessageResponse> history,
                                            UUID ownerId, UUID requestId) {
         if (requestId == null) return null;
         var focus = ResearchPlanner.answerFocus(prompt);
+        if (intent == ResearchPlanner.Intent.RETENTION) {
+            String text = prompt.toLowerCase(java.util.Locale.ROOT);
+            boolean more = text.matches("(?s).*(?:ещ[её] документы|ещ[её] файлы|другие документы).*");
+            String context = ResearchPlanner.followsUp(text)
+                    ? history.reversed().stream().filter(turn -> turn.role() == MessageRole.USER && turn.content() != null
+                            && !ResearchPlanner.followsUp(turn.content().toLowerCase(java.util.Locale.ROOT)))
+                            .map(MessageResponse::content).findFirst().orElse("") : "";
+            String topic = (prompt + " " + context).toLowerCase(java.util.Locale.ROOT);
+            String target = more ? prompt : prompt + " " + context;
+            var refs = ResearchPlanner.documentReferences(target).stream().distinct().toList();
+            boolean normative = containsAny(topic, "федеральн", "закон", "норматив", "statutory");
+            boolean pii = containsAny(topic, "персональн", "пдн", "pii");
+            boolean old = containsAny(topic, "старые документ", "старые файл", "устаревш", "давно не менял");
+            boolean active = !normative && containsAny(topic, "действующ", "нельзя удалить", "не подлежат удалению");
+            return collections.retentionResearch(ownerId, requestId, refs.size() == 1 ? refs.getFirst() : null,
+                            target, more ? context : null, normative, pii, old, active)
+                    .map(value -> answerVerifier.renderRetention(value, normative, pii, active))
+                    .onErrorResume(CollectionService.DocumentLookupException.class, error -> Mono.just(error.getReason()));
+        }
+        if (intent == ResearchPlanner.Intent.TEMPLATES) {
+            return collections.configuredTemplates(ownerId, requestId).map(rules -> {
+                if (rules.isEmpty()) return "В вашем аккаунте нет пользовательских шаблонов.";
+                var text = new StringBuilder("**Пользовательские шаблоны**\n");
+                for (var rule : rules) {
+                    text.append("\n- ").append(rule.name()).append(" · ").append(rule.retentionYears() == null
+                            ? rule.retentionDays() + " дн." : rule.retentionYears() + " г.").append(" от изменения файла");
+                    if (rule.category() != null) text.append(" · категория ").append(switch (rule.category()) {
+                        case CONTRACT -> "договор"; case ACT -> "акт"; case QUESTIONNAIRE -> "анкета";
+                        case ORDER -> "приказ"; case ACCOUNTING -> "учётная документация";
+                    });
+                    if (!rule.pathContains().isBlank()) text.append(" · путь содержит «").append(rule.pathContains()).append('»');
+                    if (!rule.nameContains().isBlank()) text.append(" · имя содержит «").append(rule.nameContains()).append('»');
+                    if (!rule.contentContains().isBlank()) text.append(" · задано условие по содержимому");
+                }
+                return text.toString();
+            });
+        }
+        if (intent == ResearchPlanner.Intent.OPTIMIZATION_WITH_DEPENDENCIES) {
+            return Mono.zip(recommendations.researchFindings(ownerId, requestId, Set.of(), null),
+                    collections.collectionRelationshipSummary(ownerId, requestId),
+                    (cards, graph) -> answerVerifier.renderOptimizationWithDependencies(cards, graph, focus));
+        }
         if (intent == ResearchPlanner.Intent.RECOMMENDATION_FILE) {
             var references = ResearchPlanner.recommendationReferences(prompt, history);
             if (references.size() != 1) {
@@ -434,10 +541,25 @@ public class OllamaChatServiceImpl implements OllamaChatService {
 
     private static String appendPiiExamples(String answer, PiiResults.Page page) {
         if (page.items().isEmpty()) return answer;
-        String examples = page.items().stream().map(file -> file.path() + " — " +
-                String.join(", ", file.categories().stream().map(ScoringTools::categoryLabel).toList()))
+        String examples = page.items().stream().map(file -> file.path() + " — " + describePiiFinding(file))
                 .collect(java.util.stream.Collectors.joining("\n• ", "\nПримеры путей и категорий:\n• ", ""));
         return answer + examples;
+    }
+
+    private static String describePiiFinding(PiiResults.File file) {
+        var details = new java.util.ArrayList<String>();
+        if (file.confirmedCategories() == null || file.reviewCategories() == null) {
+            details.add(ScoringTools.piiStatusLabel(file.status()) + " · категории: " + piiLabels(file.categories()));
+        } else {
+            if (!file.confirmedCategories().isEmpty()) details.add("обнаружены: " + piiLabels(file.confirmedCategories()));
+            if (!file.reviewCategories().isEmpty()) details.add("требуют проверки: " + piiLabels(file.reviewCategories()));
+        }
+        if (Boolean.FALSE.equals(file.scanComplete())) details.add("проверка содержимого неполная");
+        return String.join(" · ", details);
+    }
+
+    private static String piiLabels(List<String> categories) {
+        return String.join(", ", categories.stream().map(ScoringTools::categoryLabel).toList());
     }
 
     private static boolean containsAny(String text, String... values) {
@@ -534,6 +656,17 @@ public class OllamaChatServiceImpl implements OllamaChatService {
                     collections.collectionRelationshipSummary(ownerId, requestId).block(Duration.ofSeconds(60)));
         }
 
+        @Tool(description = "Read categories, policies, confirmed event years, calculated minimum periods and deletion restrictions in the selected completed collection. Accepts an exact path or an empty string for a bounded collection list. Returns no document contents or PII values.")
+        public com.trustworthyq.core.collection.documents.DocumentIndex.RetentionResearch getRetentionEvidence(
+                @ToolParam(description = "Exact path or empty for a collection list") String path,
+                @ToolParam(description = "Only statutory policies in collection results") boolean statutory,
+                @ToolParam(description = "Only files with PII findings in collection results") boolean pii,
+                @ToolParam(description = "Only active periods in collection results") boolean active) {
+            beforeCall("getRetentionEvidence", path, statutory, pii, active);
+            return record("getRetentionEvidence", collections.retentionResearch(ownerId, requestId,
+                    path == null || path.isBlank() ? null : path, "", null, statutory, pii, false, active).block(Duration.ofSeconds(45)));
+        }
+
         @Tool(description = "Return structured metadata, aging evidence, audit history, direct links, exact duplicates, shared identifiers and text-fragment matches for one exact file path in the authenticated completed collection. Document contents are never returned.")
         public CollectionService.FileEvidence getFileEvidence(
                 @ToolParam(description = "Exact path of the file in the selected collection") String path) {
@@ -541,7 +674,8 @@ public class OllamaChatServiceImpl implements OllamaChatService {
             var evidence = collections.fileEvidence(ownerId, requestId, path).block(Duration.ofSeconds(45));
             if (singleDocumentAnalysis) {
                 evidence = new CollectionService.FileEvidence(evidence.metadata(), evidence.assessment(), List.of(), 0,
-                        true, List.of(), 0, true, List.of(), 0, true, false, evidence.limitations());
+                        true, List.of(), 0, true, evidence.retentionRules(), evidence.retentionRuleCount(),
+                        evidence.retentionRulesComplete(), evidence.retentionScanPending(), evidence.limitations());
             }
             return record("getFileEvidence", evidence);
         }
@@ -557,7 +691,10 @@ public class OllamaChatServiceImpl implements OllamaChatService {
             if (summary == null || page == null) return record("inspectPii", new PiiPage(0, 0, 0, java.util.Map.of(), List.of(), null));
             return record("inspectPii", new PiiPage(summary.total(), summary.partiallyScanned(), summary.notChecked(), summary.byStatus(),
                     page.items().stream().map(file -> new PiiItem(file.path(), piiStatusLabel(file.status()),
-                            file.categories().stream().map(ScoringTools::categoryLabel).toList(), file.scanComplete(), file.retentionStatus())).toList(),
+                            file.categories().stream().map(ScoringTools::categoryLabel).toList(), file.scanComplete(),
+                            file.retentionStatus(), file.retentionRules(),
+                            file.confirmedCategories() == null ? null : file.confirmedCategories().stream().map(ScoringTools::categoryLabel).toList(),
+                            file.reviewCategories() == null ? null : file.reviewCategories().stream().map(ScoringTools::categoryLabel).toList())).toList(),
                     page.nextOffset()));
         }
 
@@ -786,6 +923,8 @@ public class OllamaChatServiceImpl implements OllamaChatService {
     public record PiiPage(long totalFiles, long partiallyScanned, long notChecked,
                           java.util.Map<String, Long> countsByStatus, List<PiiItem> findings, Long nextOffset) {}
 
-    public record PiiItem(String path, String status, List<String> categories, Boolean scanComplete, String retentionStatus) {}
+    public record PiiItem(String path, String status, List<String> categories, Boolean scanComplete, String retentionStatus,
+                          List<com.trustworthyq.core.collection.documents.DocumentIndex.Match> retentionRules,
+                          List<String> confirmedCategories, List<String> reviewCategories) {}
 
 }

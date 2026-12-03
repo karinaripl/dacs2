@@ -40,6 +40,7 @@ public final class DocumentScanner {
     private final boolean probeUntypedText;
     private final Path filesystemRoot;
     private final Map<UUID, String> terms;
+    private final boolean spreadsheet;
     private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     private boolean truncated;
     private DocumentText parsedDocument;
@@ -50,6 +51,8 @@ public final class DocumentScanner {
 
     DocumentScanner(String extension, String contentType, Map<UUID, String> terms, Path filesystemRoot) {
         String type = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
+        spreadsheet = Set.of("xlsx", "xlsm").contains(extension.toLowerCase(Locale.ROOT))
+                || type.contains("spreadsheetml") || type.contains("ms-excel.sheet");
         String mediaType = type.split(";", 2)[0].strip();
         this.probeUntypedText = mediaType.isEmpty() || mediaType.equals("application/octet-stream")
                 || mediaType.equals("binary/octet-stream");
@@ -81,7 +84,7 @@ public final class DocumentScanner {
         boolean untyped = format == Format.UNSUPPORTED;
         var document = switch (format) {
             case PDF -> truncated ? new DocumentText("", Set.of(), false) : DocumentText.pdf(bytes.toByteArray());
-            case OFFICE -> truncated ? new DocumentText("", Set.of(), false) : DocumentText.office(bytes.toByteArray());
+            case OFFICE -> truncated ? new DocumentText("", Set.of(), false) : DocumentText.office(bytes.toByteArray(), spreadsheet);
             case TEXT -> plainText();
             case UNSUPPORTED -> truncated || bytes.size() == 0
                     ? new DocumentText("", Set.of(), false) : plainText();
@@ -113,7 +116,8 @@ public final class DocumentScanner {
         // For an untyped stream, a decoded term or explicit link is useful evidence.
         // Decoding alone does not establish complete dependency coverage.
         return new DocumentEvidence(references, terms.keySet(), matches, !untyped && !truncated && document.complete(),
-                !untyped, eTag, untyped ? Set.of() : fingerprints(folded), explicitLinks, contentRulesComplete);
+                !untyped, eTag, untyped ? Set.of() : fingerprints(folded), explicitLinks, contentRulesComplete,
+                contentRulesComplete && document.piiComplete() ? RetentionEvents.extract(document.piiContent()) : Map.of());
     }
 
     public boolean usesExtractedText() {
@@ -121,11 +125,11 @@ public final class DocumentScanner {
     }
 
     public String extractedText() {
-        return parsedDocument == null ? "" : parsedDocument.content();
+        return parsedDocument == null ? "" : parsedDocument.piiContent();
     }
 
     public boolean extractedTextComplete() {
-        return parsedDocument != null && parsedDocument.complete();
+        return parsedDocument != null && parsedDocument.piiComplete();
     }
 
     private static Set<String> fingerprints(String folded) {

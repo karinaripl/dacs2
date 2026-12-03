@@ -33,3 +33,7 @@ databaseChangeLog:
       file: db/changelog/changes/015-recover-scan-count.yaml
   - include:
       file: db/changelog/changes/016-decision-jobs.yaml
+  - include:
+      file: db/changelog/changes/017-normative-retention.yaml
+  - include:
+      file: db/changelog/changes/018-document-categories.yaml

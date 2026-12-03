@@ -7,6 +7,7 @@ import com.trustworthyq.core.collection.service.CollectionService.FileEvidence;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
+import com.trustworthyq.core.collection.documents.DocumentIndex.Match;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -24,6 +25,22 @@ import java.util.Set;
 @Component
 final class ResearchAnswerVerifier {
     private static final int RECOMMENDATION_EXAMPLES = 3;
+
+    String renderOptimizationWithDependencies(List<Recommendation.Detail> cards,
+            com.trustworthyq.core.collection.service.CollectionService.CollectionRelationshipSummary graph, AnswerFocus focus) {
+        var result = new StringBuilder(renderRecommendationResearch(ResearchPlanner.Intent.OPTIMIZATION, cards, Set.of(), false, focus));
+        result.append("\n\nПо графу: ").append(graph.totalFiles()).append(" документов, явных ссылок: ")
+                .append(graph.edgeCounts().getOrDefault("DOCUMENT_REFERENCE", 0L)).append('.');
+        if (!graph.complete()) result.append(" Покрытие графа неполное.");
+        var linked = cards.stream().flatMap(card -> card.objects().stream())
+                .filter(object -> object.constraints() != null && !object.constraints().referencedBy().isEmpty())
+                .map(Recommendation.ObjectFacts::path).distinct().limit(3).toList();
+        if (!linked.isEmpty()) {
+            result.append("\nУ этих файлов с рекомендациями есть входящие ссылки. Проверьте их перед изменением:");
+            linked.forEach(path -> result.append("\n- `").append(escape(path)).append("`"));
+        }
+        return result.toString();
+    }
 
     String renderRecommendationResearch(ResearchPlanner.Intent intent, List<Recommendation.Detail> evidence,
                                         Set<Recommendation.Type> savingsTypes, boolean temporary, AnswerFocus focus) {
@@ -150,12 +167,8 @@ final class ResearchAnswerVerifier {
             }
             if ("SYNTHETIC".equals(audit.quality())) answer.append(" Сведения относятся к демонстрационному сценарию.");
         }
-        for (var rule : file.retentionRules()) {
-            answer.append("\n- Шаблон хранения «").append(escape(rule.name())).append("»: ")
-                    .append(rule.active() ? "действует" : "срок истёк");
-            if (rule.retainUntil() != null) answer.append(" (до ").append(rule.retainUntil()).append(')');
-            answer.append('.');
-        }
+        file.retentionRules().forEach(rule -> appendRetentionRule(answer, rule));
+        if (file.retentionRules().isEmpty()) answer.append("\n- Уточните назначение документа и применимую политику хранения.");
         if (file.retentionScanPending() || !file.retentionRulesComplete()) answer.append("\n- Проверка шаблонов хранения неполна.");
         for (var edge : file.directLinks().stream().limit(focus.fullList() ? Long.MAX_VALUE : 3).toList()) {
             boolean unknown = edge.evidence().stream().anyMatch(proof -> "REFERENCE_SOURCE_UNKNOWN".equals(proof.kind()));
@@ -210,6 +223,9 @@ final class ResearchAnswerVerifier {
         var reasons = new LinkedHashSet<String>();
         for (var target : targets) target.restrictions().forEach(reason -> reasons.add(restrictionLabel(reason.name())));
         if (file.retentionRules().stream().anyMatch(rule -> rule.active())) reasons.add(restrictionLabel("RETENTION_ACTIVE"));
+        if (file.retentionRules().isEmpty() || file.retentionRules().stream().anyMatch(Match::requiresRetentionReview)) {
+            reasons.add(restrictionLabel("RETENTION_UNKNOWN"));
+        }
         if (file.retentionScanPending()) reasons.add(restrictionLabel("RESCAN_REQUIRED"));
         if (file.directLinks().stream().anyMatch(edge -> path.equals(edge.toPath()))) {
             reasons.add(restrictionLabel("DEPENDENCY"));
@@ -772,6 +788,78 @@ final class ResearchAnswerVerifier {
         return answer.toString();
     }
 
+    String renderRetention(com.trustworthyq.core.collection.documents.DocumentIndex.RetentionResearch evidence,
+                           boolean normativeOnly, boolean pii, boolean activeOnly) {
+        if (evidence.ambiguous()) return "Уточните полный путь. В выбранном сборе найдено несколько подходящих имён.";
+        if (evidence.total() == 0) return evidence.selectedPath() == null
+                ? "В выбранном сборе нет документов, удовлетворяющих этим условиям хранения."
+                : "Документ не найден в выбранном сборе.";
+        var answer = new StringBuilder();
+        if (evidence.selectedPath() == null) answer.append("Документов по запросу в выбранном сборе: ")
+                .append(evidence.total()).append(". Показано: ").append(evidence.documents().size()).append(".\n");
+        for (var file : evidence.documents()) {
+            answer.append("\n**Файл:** `").append(escape(file.path())).append("`");
+            if (file.classification().category() != null) {
+                var name = switch (file.classification().category()) {
+                    case ACT -> "акт";
+                    case CONTRACT -> "договор";
+                    case ACCOUNTING -> "учётная документация";
+                    case ORDER -> "приказ";
+                    case QUESTIONNAIRE -> "анкета";
+                };
+                answer.append(" · ").append(name).append(file.classification().state().name().equals("CONFIRMED")
+                        ? " (категория подтверждена пользователем)" : " (предполагаемая категория)");
+            }
+            if (pii) answer.append("\n- ПДн: ").append(switch (java.util.Objects.toString(file.piiStatus(), "")) {
+                case "DETECTED" -> "есть подтверждённые находки";
+                case "REVIEW_REQUIRED" -> "есть находки, требующие проверки";
+                case "NOT_DETECTED" -> "совпадений не найдено";
+                default -> "нет результата полной проверки";
+            });
+            var rules = file.rules().stream().filter(rule -> evidence.selectedPath() != null
+                    || ((!normativeOnly || rule.policy() != null) && (!activeOnly || rule.active() && rule.retainUntil() != null))).toList();
+            if (rules.isEmpty()) answer.append("\n- Применимый срок по выбранным условиям не установлен.");
+            else rules.forEach(rule -> appendRetentionRule(answer, rule));
+            if (file.incomingReferences() > 0) answer.append("\n- Входящих ссылок: ").append(file.incomingReferences()).append('.');
+            if (file.needsScan()) answer.append("\n- Проверка применимости шаблонов неполна.");
+            if (file.blocked()) answer.append("\n- Индекс хранения и зависимостей блокирует удаление.");
+            answer.append('\n');
+        }
+        return answer.append("\nПроверены правила реализованного каталога и настроенные шаблоны. Истечение минимума само по себе не разрешает удаление.").toString();
+    }
+
+    private static void appendRetentionRule(StringBuilder answer, Match rule) {
+        answer.append("\n- Шаблон хранения «").append(escape(rule.name())).append("»: ")
+                .append(rule.policyState() == null
+                        ? (rule.retainUntil() == null ? "дата окончания неизвестна" : rule.active() ? "действует" : "срок истёк")
+                        : switch (rule.policyState()) {
+                            case SUGGESTED -> "кандидат, подтвердите назначение и применимость";
+                            case EVENT_YEAR_REQUIRED -> "применимость подтверждена, требуется год события";
+                            case ACTIVE -> "действует нормативный минимум";
+                            case MINIMUM_EXPIRED -> "нормативный минимум истёк, требуется проверка остальных ограничений";
+                        });
+        if (rule.retainUntil() != null) answer.append(" (до ").append(rule.retainUntil()).append(')');
+        if (rule.policy() != null) answer.append(". ").append(rule.policy().legalBasis())
+                .append(" · ").append(rule.policy().startEvent()).append(" · [Источник](")
+                .append(rule.policy().sourceUrl()).append(')');
+        var calculation = rule.calculation();
+        if (calculation != null) answer.append(". Год события: ").append(calculation.eventYear())
+                .append(" (введён пользователем при подтверждении политики). Начало отсчёта: ")
+                .append(calculation.startDate()).append(" + ").append(calculation.minimumYears())
+                .append(" календарных лет = ").append(calculation.minimumUntil());
+        var proposed = rule.eventEvidence();
+        if (proposed != null && proposed.status() == com.trustworthyq.core.collection.documents.RetentionEventEvidence.Status.CONFLICT) {
+            answer.append(". Есть противоречивые сведения о годе события. Годы по обозначению события в документе: ")
+                    .append(proposed.contentYears());
+            if (!proposed.filenameYears().isEmpty()) answer.append(", дополнительный признак из имени: ").append(proposed.filenameYears());
+        } else if (calculation == null && proposed != null && proposed.preview() != null) {
+            answer.append(". Из обозначения события в документе предложен ").append(proposed.preview().eventYear())
+                    .append(" год. Предварительный расчёт: ").append(proposed.preview().startDate())
+                    .append(" → ").append(proposed.preview().minimumUntil()).append(". Требуется подтверждение");
+        }
+        answer.append('.');
+    }
+
     String renderFileAnalysis(List<Entry> evidence) {
         JsonNode file = null;
         for (Entry entry : evidence) {
@@ -809,6 +897,17 @@ final class ResearchAnswerVerifier {
         String qualityReason = scalar(file, "/metadata/audit/qualityReason");
         if (qualityReason != null && !qualityReason.isBlank()) answer.append(" (деталь источника: ").append(humanReason(qualityReason)).append(")");
         answer.append(".\n");
+
+        if (file.path("retentionRules").isArray()) {
+            answer.append("\n### Сроки хранения\n");
+            var rules = file.path("retentionRules");
+            rules.forEach(rule -> appendRetentionRule(answer, mapper.treeToValue(rule, Match.class)));
+            if (rules.isEmpty()) answer.append("\n- Уточните назначение документа и применимую политику хранения.");
+            if (file.path("retentionScanPending").asBoolean() || !file.path("retentionRulesComplete").asBoolean()) {
+                answer.append("\n- Проверка шаблонов хранения неполна.");
+            }
+            answer.append('\n');
+        }
 
         answer.append("\n## Аналитические выводы\n\n");
         appendMetricExplanation(answer, file, "U", u);

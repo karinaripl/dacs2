@@ -128,8 +128,9 @@ class OllamaChatServiceImplTest {
                 java.util.Map.of("DETECTED", 1L, "REVIEW_REQUIRED", 0L, "NOT_DETECTED", 1L, "NOT_SCANNED", 1L,
                         "PARTIAL", 0L, "UNSUPPORTED", 0L, "ERROR", 0L))));
         when(piiResults.files(owner, run, Filter.FINDINGS, null, 0, 5)).thenReturn(Mono.just(
-                new Page(List.of(new File("document.txt", "/data/document.txt", "DETECTED", List.of("SNILS"),
-                        List.of("SNILS"), true, "test", "UNKNOWN", null)), null)));
+                new Page(List.of(new File("document.txt", "/data/document.txt", "DETECTED", List.of("SNILS", "PASSPORT_RU"),
+                        List.of("checksum", "context"), true, "test", "UNKNOWN", null, List.of(),
+                        List.of("SNILS"), List.of("PASSPORT_RU"))), null)));
 
         var result = tools().inspectPii(0, 20);
 
@@ -138,7 +139,8 @@ class OllamaChatServiceImplTest {
         assertThat(result.notChecked()).isEqualTo(1);
         assertThat(result.findings()).singleElement().satisfies(item -> {
             assertThat(item.status()).isEqualTo("найдены совпадения");
-            assertThat(item.categories()).containsExactly("номер СНИЛС");
+            assertThat(item.confirmedCategories()).containsExactly("номер СНИЛС");
+            assertThat(item.reviewCategories()).containsExactly("номер российского паспорта");
             assertThat(item.path()).isEqualTo("/data/document.txt");
         });
     }

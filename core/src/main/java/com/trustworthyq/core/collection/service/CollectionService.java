@@ -209,6 +209,18 @@ public class CollectionService {
                 });
     }
 
+    public Mono<DocumentIndex.RetentionResearch> retentionResearch(UUID owner, UUID runId, String path,
+            String question, String excludedDocument, boolean normativeOnly, boolean piiOnly, boolean oldOnly, boolean activeOnly) {
+        return completed(owner, runId).then(Mono.defer(() -> responses.recommendationRun(runId, owner)))
+                .flatMap(run -> documents.load(owner, run.implementationId(), runId))
+                .map(index -> index.retentionResearch(path == null ? null : resolveFilePath(index, path),
+                        question, excludedDocument, normativeOnly, piiOnly, oldOnly, activeOnly));
+    }
+
+    public Mono<List<DocumentTemplates.Template>> configuredTemplates(UUID owner, UUID runId) {
+        return completed(owner, runId).then(Mono.defer(() -> templates.list(owner).collectList()));
+    }
+
     private static String resolveFilePath(DocumentIndex.Index index, String requestedPath) {
         if (requestedPath == null || requestedPath.isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Укажите имя или путь документа");
