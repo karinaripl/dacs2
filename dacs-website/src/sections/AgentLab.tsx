@@ -7,7 +7,7 @@ export function AgentLab() {
   const reduceMotion = useReducedMotion()
   const sectionRef = useRef<HTMLElement>(null)
   const isVisible = useInView(sectionRef, { once: true, amount: .2 })
-  const [scenarioIndex, setScenarioIndex] = useState(0)
+  const [scenarioIndex, setScenarioIndex] = useState(5)
   const [replayKey, setReplayKey] = useState(0)
   const [sequenceStep, setSequenceStep] = useState(0)
   const [evidenceOpen, setEvidenceOpen] = useState(true)
@@ -48,6 +48,7 @@ export function AgentLab() {
               <div className="answer-title"><Sparkles size={15} /><h3>{scenario.title}</h3></div><p className="answer-summary">{scenario.summary}</p>
               <div className="answer-cards"><div className="answer-facts"><div className="answer-card-label"><FileSearch size={14} /> ОСНОВАНИЯ</div>{scenario.evidence.map((fact) => <div className="fact-line" key={fact}><Check size={13} /><span>{fact}</span></div>)}</div><div className="answer-limits"><div className="answer-card-label"><ShieldAlert size={14} /> ОГРАНИЧЕНИЯ</div><p>{scenario.limits}</p></div></div>
               <div className="next-actions"><b>Что проверить дальше</b>{scenario.suggestions.map((suggestion) => <span key={suggestion}><ArrowRight size={13} /> {suggestion}</span>)}</div>
+              {scenarioIndex === 5 && <div className="agent-recommendation"><span>РЕКОМЕНДАЦИЯ В СЦЕНАРИИ · НЕ РЕЗУЛЬТАТ РЕАЛЬНОГО ЗАПРОСА</span><p>Пока не выбирать копию для удаления. Сначала подтвердить полноту журнала обращений, сверить зависимости и применимые сроки хранения. Если оснований недостаточно — оставить вопрос на ручную проверку.</p></div>}
               <button className="evidence-toggle" onClick={() => setEvidenceOpen((open) => !open)} aria-expanded={evidenceOpen}><GitBranch size={14} /> Связанные материалы <ChevronDown size={14} className={evidenceOpen ? 'chevron-up' : ''} /></button>
               {evidenceOpen && <div className="evidence-list">{scenario.evidence.slice(0, 3).map((item, index) => <div key={item}><span className="evidence-number">0{index + 1}</span><span>{item}</span><span className="evidence-demo-tag">демо</span></div>)}</div>}
             </motion.div>}</AnimatePresence>
